@@ -28,6 +28,8 @@ const invokes = {
   'project:add':           { request: nothing(), response: state() },
   'project:remove':        { request: object(['projectId']), response: state() },
   'project:move':          { request: object(['projectId', 'beforeProjectId']), response: state() },
+  'files:list':            { request: object(['sessionId', 'relativePath', 'offset']), response: object(['entries', 'nextOffset'], ['error']) },
+  'files:preview':         { request: object(['sessionId', 'relativePath']), response: object(['text'], ['media', 'error']) },
   'session:move':          { request: object(['sessionId', 'beforeSessionId']), response: state() },
   'session:create':        { request: object(['projectId', 'agentId'], ['branch']), response: state() },
   'session:rename':        { request: object(['sessionId', 'title']), response: state() },

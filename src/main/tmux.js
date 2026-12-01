@@ -126,26 +126,29 @@ set  -g  assume-paste-time 0
 // Command chords become Home, End and C-u, which such programs bind themselves:
 // a readline ^A would increment a number in vim.
 // The renderer sends the User keys below for Command-Left, -Right and -Delete.
+const RETURN_TO_PROMPT_KEY = 9004;
 const KEY_ROUTING = `# Hangar's macOS editing chords. Rewritten by the app; sourced on every attach.
 set  -s  user-keys[0] "\\e[9001~"
 set  -s  user-keys[1] "\\e[9002~"
 set  -s  user-keys[2] "\\e[9003~"
+set  -s  user-keys[3] "\\e[${RETURN_TO_PROMPT_KEY}~"
 bind -T root User0   if-shell -F "#{alternate_on}" { send-keys Home } { send-keys -H 01 }
 bind -T root User1   if-shell -F "#{alternate_on}" { send-keys End } { send-keys -H 05 }
 bind -T root User2   if-shell -F "#{alternate_on}" { send-keys C-u } { send-keys -H 15 }
 bind -T root M-Left  if-shell -F "#{alternate_on}" { send-keys M-Left } { send-keys -H 1b 62 }
 bind -T root M-Right if-shell -F "#{alternate_on}" { send-keys M-Right } { send-keys -H 1b 66 }
+${['root', 'copy-mode', 'copy-mode-vi'].map(table =>
+  `bind -T ${table} User3 if-shell -F "#{pane_in_mode}" { send-keys -X cancel }`).join('\n')}
 `;
 
-// tmux's own mouse selection (ADR-094): drag, double- or triple-click selects
-// and copies on release via copy-command, as in other terminals. One change
-// from tmux 3.7b's built-in table (ADR-095): a copy made while scrolled into
-// history keeps the viewport there instead of snapping back to the prompt.
+// tmux sends mouse selections directly to pbcopy via copy-command. Using
+// pipe instead of copy-pipe avoids a second pasteboard write via OSC 52.
+// A copy from history keeps the viewport in place.
 // Spelled out rather than omitted so a running server that sourced an older
 // Hangar override converges on its next attach. Mouse-aware CLIs still
 // receive ordinary mouse input. Double-click treats URLs and paths as words.
-const COPY_ON_RELEASE = 'if-shell -F "#{scroll_position}" { send-keys -X copy-pipe } { send-keys -X copy-pipe-and-cancel }';
-const SELECTION_BINDINGS = `# tmux default mouse selection: copy on release.
+const COPY_ON_RELEASE = 'if-shell -F "#{scroll_position}" { send-keys -X pipe } { send-keys -X pipe-and-cancel }';
+const SELECTION_BINDINGS = `# tmux mouse selection: copy on release.
 set -gw word-separators " \\"'\`()[]{}<>|,;"
 ${['copy-mode', 'copy-mode-vi'].map(table => `unbind -q -T ${table} MouseUp1Pane
 bind -T ${table} MouseDown1Pane select-pane
@@ -155,7 +158,7 @@ bind -T ${table} DoubleClick1Pane select-pane \\; send-keys -X select-word \\; r
 bind -T ${table} TripleClick1Pane select-pane \\; send-keys -X select-line \\; run-shell -d 0.3 \\; ${COPY_ON_RELEASE}`).join('\n')}
 bind -T root MouseDown1Pane select-pane -t = \\; send-keys -M
 bind -T root MouseDrag1Pane if-shell -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send-keys -M } { copy-mode -M }
-${[['DoubleClick1Pane', 'select-word'], ['TripleClick1Pane', 'select-line']].map(([key, command]) => `bind -T root ${key} select-pane -t = \\; if-shell -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send-keys -M } { copy-mode -H ; send-keys -X ${command} ; run-shell -d 0.3 ; send-keys -X copy-pipe-and-cancel }`).join('\n')}
+${[['DoubleClick1Pane', 'select-word'], ['TripleClick1Pane', 'select-line']].map(([key, command]) => `bind -T root ${key} select-pane -t = \\; if-shell -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send-keys -M } { copy-mode -H ; send-keys -X ${command} ; run-shell -d 0.3 ; send-keys -X pipe-and-cancel }`).join('\n')}
 `;
 
 // The 0.6.0 non-copying block, removed from existing tmux.conf files.
@@ -196,7 +199,7 @@ setw -g  aggressive-resize on
 # never auto-kill a session just because nobody is watching
 set  -g  destroy-unattached off
 
-# Explicit Copy sends the selected text to the macOS pasteboard.
+# Mouse selections copy to the macOS pasteboard.
 set  -s  copy-command '/usr/bin/pbcopy'
 
 # Smooth single-line trackpad/wheel scrolling instead of default 5-line jumps
@@ -238,14 +241,14 @@ function ensureTmuxConf() {
       /^# Copy without losing the scroll position\.\n[\s\S]*?(?=\n# Replace tmux's right-click pane menu)/m,
       SELECTION_BINDINGS,
     ).replace(LEGACY_SELECTION_BLOCK, SELECTION_BINDINGS).replace('# A completed mouse/keyboard selection is copied to the macOS pasteboard.\n# tmux\'s default copy-mode bindings already call copy-pipe-and-cancel.',
-      '# Explicit Copy sends the selected text to the macOS pasteboard.');
+      '# Mouse selections copy to the macOS pasteboard.');
     if (migrated !== current) {
       fs.writeFileSync(CONF, migrated, 'utf8');
       current = migrated;
     }
     if (!current.includes('copy-command')) {
       fs.appendFileSync(CONF, `
-# Explicit Copy sends selected text to the macOS pasteboard
+# Mouse selections copy to the macOS pasteboard.
 set  -s  copy-command '/usr/bin/pbcopy'
 `, 'utf8');
     }
@@ -569,8 +572,8 @@ async function hasPaneSelection(name) {
 
 async function copyPaneSelection(name) {
   if (!await hasPaneSelection(name)) return { copied: false };
-  // Keep the highlight and viewport intact. The pipe runs only for explicit Copy.
-  await tmux(['send-keys', '-X', '-t', `=${name}:`, 'copy-pipe-no-clear', '/usr/bin/pbcopy']);
+  // Keep the highlight and viewport intact and write directly to the pasteboard.
+  await tmux(['send-keys', '-X', '-t', `=${name}:`, 'pipe-no-clear', '/usr/bin/pbcopy']);
   return { copied: true };
 }
 
@@ -699,6 +702,13 @@ async function sendKeys(name, text, enter = true) {
   await tmux(args);
 }
 
+/** Order returning to the prompt with the attached client's actual keystrokes. */
+function attachInput(data) {
+  const isReport = data.startsWith('\x1b[<') || data.startsWith('\x1b[M')
+    || data === '\x1b[I' || data === '\x1b[O';
+  return data && !isReport ? `\x1b[${RETURN_TO_PROMPT_KEY}~${data}` : data;
+}
+
 /** Arguments for spawning an attached client. Used by node-pty in Phase 3. */
 function attachArgs(name) {
   // Existing servers have already read tmux.conf. Apply the key transport
@@ -716,7 +726,7 @@ function attachArgs(name) {
 module.exports = {
   SOCKET, PREFIX, HANGAR_DIR, CONF,
   tmux, tmuxBin, tmuxEnv, slugify, createSession, listSessions, listPanes,
-  hasSession, killSession, killServer, capturePane, captureFullScrollback, sendKeys, attachArgs,
+  hasSession, killSession, killServer, capturePane, captureFullScrollback, sendKeys, attachArgs, attachInput,
   stopPaneCapture, paneCurrentCommand, captureChatOutput,
   hasPaneSelection, copyPaneSelection, clearPane, paneScrollState, scrollPaneToBottom, searchPane, moveCursorInLine, logicalLineSpan,
   ensureTmuxConf, configureSelectionStyle, applySelectionStyle,

@@ -50,7 +50,7 @@ function open({ sessionId, tmuxName, cols, rows, onData, onExit }) {
 }
 
 function write(sessionId, data) {
-  ptys.get(sessionId)?.p?.write(data);
+  ptys.get(sessionId)?.p?.write(t.attachInput(data));
 }
 
 function resize(sessionId, cols, rows) {

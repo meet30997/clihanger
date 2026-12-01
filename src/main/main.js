@@ -2,7 +2,7 @@
 
 const {
   app, BrowserWindow, ipcMain, dialog, Notification, Menu, shell, Tray, nativeImage,
-  nativeTheme, systemPreferences,
+  nativeTheme, protocol, systemPreferences,
 } = require('electron');
 const path = require('path');
 const os = require('os');
@@ -17,12 +17,18 @@ const { applyLaunchOptions } = require('./agent-options');
 const tmux = require('./tmux');
 const presets = require('./presets');
 const chatTitles = require('./chat-titles');
+const projectFiles = require('./project-files');
 const {
   validateInvokeRequest,
   validateInvokeResponse,
   validateEvent,
 } = require('./ipc-contract');
 const { FALLBACK: FALLBACK_APPEARANCE, observeAppearance } = require('./appearance');
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: projectFiles.MEDIA_SCHEME,
+  privileges: { standard: true, secure: true, stream: true },
+}]);
 
 let win = null;
 let hookServer = null;
@@ -273,6 +279,10 @@ function createWindow() {
     app.quit();
   });
   win.webContents.on('did-finish-load', syncOptionMetaMenu);
+  win.webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) projectFiles.clearPreview();
+  });
+  win.webContents.on('destroyed', projectFiles.clearPreview);
   // Never open web content in an Electron window: send http(s) links to the
   // default browser and block in-app navigation away from the renderer.
   const openInBrowser = (url) => {
@@ -366,6 +376,22 @@ async function syncOptionMetaMenu() {
   } catch {}
 }
 
+function terminalEditMenuItem(label, key, action) {
+  return {
+    label,
+    accelerator: `CmdOrCtrl+${key}`,
+    click: () => {
+      if (!win || win.isDestroyed()) return;
+      const contents = win.webContents;
+      // Terminal selections are outside the browser's editable text range.
+      const event = JSON.stringify(`hangar:${action}`);
+      contents.executeJavaScript(`window.dispatchEvent(new CustomEvent(${event}, { cancelable: true }))`)
+        .then((unhandled) => { if (unhandled && !contents.isDestroyed()) contents[action](); })
+        .catch((err) => console.error(`Failed to route ${label}:`, err.message));
+    },
+  };
+}
+
 function buildMenu() {
   const template = [
     {
@@ -431,20 +457,9 @@ function buildMenu() {
         { role: 'redo' },
         { type: 'separator' },
         { role: 'cut' },
-        {
-          label: 'Copy', accelerator: 'CmdOrCtrl+C',
-          click: () => {
-            if (!win || win.isDestroyed()) return;
-            const contents = win.webContents;
-            // Native Copy does not fire a DOM copy event for tmux's selection,
-            // which has no browser range. Offer it to the terminal first.
-            contents.executeJavaScript('window.dispatchEvent(new CustomEvent("hangar:copy", { cancelable: true }))')
-              .then((unhandled) => { if (unhandled && !contents.isDestroyed()) contents.copy(); })
-              .catch((err) => console.error('Failed to route Copy:', err.message));
-          },
-        },
-        { role: 'paste' },
-        { role: 'selectAll' },
+        terminalEditMenuItem('Copy', 'C', 'copy'),
+        terminalEditMenuItem('Paste', 'V', 'paste'),
+        terminalEditMenuItem('Select All', 'A', 'selectAll'),
       ],
     },
     {
@@ -597,6 +612,7 @@ function buildMenu() {
 app.on('accessibility-support-changed', () => broadcast('state:changed', getStateWithTmux()));
 
 app.whenReady().then(async () => {
+  protocol.handle(projectFiles.MEDIA_SCHEME, (request) => projectFiles.serveMedia(request, filesRoot));
   // Follow macOS; this also drives prefers-color-scheme in the renderer.
   nativeTheme.themeSource = 'system';
   appearanceObserver = observeAppearance({
@@ -816,10 +832,29 @@ handleChecked('session:handoff', async (_e, { sessionId, lines }) => {
   return sessions.getHandoffData(sessionId, { lines });
 });
 
+function filesRoot(sessionId) {
+  const { sessions: rows, projects } = store.load();
+  const session = rows.find((row) => row.id === sessionId);
+  if (!session) return null;
+  const project = projects.find((row) => row.id === session.projectId);
+  return session.worktreePath || project?.path || session.launchPath;
+}
+
+handleChecked('files:list', (_e, { sessionId, relativePath, offset }) => {
+  return projectFiles.list(filesRoot(sessionId), relativePath, offset);
+});
+
+handleChecked('files:preview', (_e, { sessionId, relativePath }) => {
+  return projectFiles.preview(filesRoot(sessionId), relativePath, sessionId);
+});
+
 handleChecked('session:kill', async (_e, { sessionId }) => {
   acknowledgeNotification(sessionId);
   const state = getStateWithTmux(await sessions.killSession(sessionId));
-  broadcast('state:changed', state);
+  // Cleanup warnings belong only to this invocation's response, not state events.
+  const eventState = { ...state };
+  delete eventState.lastWarning;
+  broadcast('state:changed', eventState);
   return state;
 });
 

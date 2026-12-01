@@ -47,6 +47,11 @@ contextBridge.exposeInMainWorld('hangar', {
   killSession:   (sessionId)      => invokeChecked('session:kill', { sessionId }),
   getSessionHandoff: (sessionId, lines) =>
                                      invokeChecked('session:handoff', { sessionId, lines }),
+  listProjectFiles: (sessionId, relativePath, offset) =>
+                                     invokeChecked('files:list', { sessionId, relativePath, offset }),
+  // Media previews return an opaque, main-owned URL alongside the text field.
+  previewProjectFile: (sessionId, relativePath) =>
+                                     invokeChecked('files:preview', { sessionId, relativePath }),
 
   // presets — Phase 2 (F3)
   listPresets:   (projectId)      => invokeChecked('preset:list', { projectId }),

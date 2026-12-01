@@ -228,6 +228,7 @@ function hasActiveTerminal() {
 
 const ICONS = {
   activity:     '<path d="M1.5 8h3l2-5 3 10 2-5h3"/>',
+  folder:       '<path d="M2 5a1.5 1.5 0 0 1 1.5-1.5h3L8 5h4.5A1.5 1.5 0 0 1 14 6.5v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z"/>',
   inspector:    '<rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/>',
   plus:         '<path d="M8 3.75v8.5M3.75 8h8.5"/>',
   close:        '<path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/>',
@@ -269,6 +270,7 @@ function mountStaticIcons() {
     ['#ports-refresh', 'refresh'],
     ['#sidebar-ports .icon-slot', 'activity'],
     ['#inspector-toggle', 'inspector'],
+    ['#topbar-files', 'folder'],
     ['.ports-search .icon-slot', 'search'],
     ['#next-waiting .icon-slot', 'chat'],
     ['#no-tmux-banner .banner-icon', 'warning'],
@@ -699,6 +701,18 @@ let termSearchQuery = '';
 let termSearchMatchCount = 0;
 let currentTermSearchIdx = -1;
 let termSearchRequest = 0;
+let termSearchQueue = Promise.resolve();
+
+function queueTermSearch(sessionId, query, direction, request) {
+  // tmux searches move a shared copy cursor. Keep steps in order and skip
+  // queued work whose query or session was replaced before it could start.
+  const search = termSearchQueue.catch(() => {}).then(() => {
+    if (request !== termSearchRequest || sessionId !== activeId || $('#term-search').hidden) return null;
+    return window.hangar.searchTerminal(sessionId, query, direction);
+  });
+  termSearchQueue = search;
+  return search;
+}
 
 function openTermSearch() {
   if (!hasActiveTerminal()) return;
@@ -729,37 +743,38 @@ function closeTermSearch() {
 }
 
 async function runTermSearch(query) {
+  const request = ++termSearchRequest;
   termSearchQuery = (query || '').trim() ? query : '';
   termSearchMatchCount = 0;
   currentTermSearchIdx = -1;
   const countEl = $('#term-search-count');
+  if (countEl) countEl.textContent = '';
 
   if (!termSearchQuery || !activeId || !terms.has(activeId)) {
-    if (countEl) countEl.textContent = '';
     return;
   }
 
-  const request = ++termSearchRequest;
   const sessionId = activeId;
   try {
-    const result = await window.hangar.searchTerminal(sessionId, termSearchQuery, 'start');
-    if (request !== termSearchRequest || sessionId !== activeId) return;
+    const result = await queueTermSearch(sessionId, termSearchQuery, 'start', request);
+    if (!result || request !== termSearchRequest || sessionId !== activeId) return;
     termSearchMatchCount = result.matchCount;
     currentTermSearchIdx = result.matchCount > 0 ? 0 : -1;
     if (countEl) countEl.textContent = result.matchCount > 0 ? `1 of ${result.matchCount}` : '0 of 0';
     updateCopyModeBadge(sessionId, result);
   } catch (err) {
-    if (request === termSearchRequest && countEl) countEl.textContent = 'Search failed';
+    if (request === termSearchRequest && sessionId === activeId && countEl) countEl.textContent = 'Search failed';
   }
 }
 
 async function navigateTermSearch(step) {
   if (termSearchMatchCount === 0 || !activeId || !termSearchQuery) return;
+  const request = termSearchRequest;
   const sessionId = activeId;
   const direction = step < 0 ? 'previous' : 'next';
   try {
-    const result = await window.hangar.searchTerminal(sessionId, termSearchQuery, direction);
-    if (sessionId !== activeId) return;
+    const result = await queueTermSearch(sessionId, termSearchQuery, direction, request);
+    if (!result || request !== termSearchRequest || sessionId !== activeId) return;
     termSearchMatchCount = result.matchCount;
     if (termSearchMatchCount === 0) {
       currentTermSearchIdx = -1;
@@ -772,7 +787,9 @@ async function navigateTermSearch(step) {
     const countEl = $('#term-search-count');
     if (countEl) countEl.textContent = `${currentTermSearchIdx + 1} of ${termSearchMatchCount}`;
     updateCopyModeBadge(sessionId, result);
-  } catch {}
+  } catch {
+    if (request === termSearchRequest && sessionId === activeId) $('#term-search-count').textContent = 'Search failed';
+  }
 }
 
 $('#term-search-input')?.addEventListener('input', (e) => {
@@ -1253,8 +1270,7 @@ $('#tree')?.addEventListener('keydown', (e) => {
 
 /* ---------- Terminals & WebLinks ---------- */
 
-// tmux owns ordinary selections and copies them on release (ADR-094). xterm
-// owns local (Option-drag) selections, which Copy writes to the pasteboard.
+// Copy the current xterm selection or ask tmux for its own selection.
 async function copyTerminalSelection(sessionId) {
   const entry = terms.get(sessionId);
   if (!entry) return;
@@ -1271,11 +1287,23 @@ async function copyTerminalSelection(sessionId) {
   }
 }
 
-window.addEventListener('hangar:copy', (event) => {
-  if (!activeId || !terms.get(activeId)?.el.contains(document.activeElement)) return;
-  event.preventDefault();
-  copyTerminalSelection(activeId);
-});
+const terminalEditActions = {
+  copy: (sessionId) => copyTerminalSelection(sessionId),
+  paste: (_sessionId, term) => {
+    const text = window.hangar.readClipboardText();
+    if (text) term.paste(text);
+  },
+  selectAll: (_sessionId, term) => term.selectAll(),
+};
+
+for (const [action, run] of Object.entries(terminalEditActions)) {
+  window.addEventListener(`hangar:${action}`, (event) => {
+    const entry = terms.get(activeId);
+    if (!entry?.el.classList.contains('active') || !entry.el.contains(document.activeElement)) return;
+    event.preventDefault();
+    run(activeId, entry.term);
+  });
+}
 
 // Catch browser Copy before xterm's textarea handler as well. Inputs elsewhere
 // in the app retain the browser's normal copy behavior.
@@ -1308,6 +1336,87 @@ function startCapability(session) {
 }
 const wheelRemainders = new Map(); // sessionId → fractional terminal rows
 
+function terminalMouseCell(term, rect, event) {
+  const col = Math.floor((event.clientX - rect.left) / rect.width * term.cols) + 1;
+  const row = Math.floor((event.clientY - rect.top) / rect.height * term.rows) + 1;
+  return `${Math.max(1, Math.min(term.cols, col))};${Math.max(1, Math.min(term.rows, row))}`;
+}
+
+function trackTerminalSelection(sessionId, term, el) {
+  let stop = null;
+  const screen = term.element.querySelector('.xterm-screen');
+  el.addEventListener('mousedown', (press) => {
+    if (press.button !== 0 || press.ctrlKey || !screen.contains(press.target)) return;
+    stop?.();
+    const mode = term.modes.mouseTrackingMode;
+    const local = press.altKey || mode === 'none';
+    const canResume = !local && (mode === 'drag' || mode === 'any');
+    if (!local) term.clearSelection();
+
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    const cell = (event) => {
+      const rect = screen.getBoundingClientRect();
+      return rect.width && rect.height ? terminalMouseCell(term, rect, event) : null;
+    };
+    let lastCell = cell(press);
+    let trackingInterrupted = false;
+    // xterm removes its document drag listeners if tmux turns tracking off
+    // during a redraw. Turning it back on only prepares the next press.
+    const observer = canResume ? new MutationObserver((changes) => {
+      if (changes.some(({ oldValue }) => !oldValue?.split(/\s+/).includes('enable-mouse-events'))
+        || term.modes.mouseTrackingMode === 'none') trackingInterrupted = true;
+    }) : null;
+    observer?.observe(term.element, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+
+    const sendMouse = (code, at, end = 'M') => {
+      if (at) window.hangar.termInput(sessionId, `\x1b[<${code};${at}${end}`);
+    };
+    stop = () => {
+      observer?.disconnect();
+      listeners.abort();
+      stop = null;
+    };
+
+    if (canResume) {
+      document.addEventListener('mousemove', (event) => {
+        if (!(event.buttons & 1)) return;
+        const at = cell(event);
+        if (!at || at === lastCell) return;
+        lastCell = at;
+        if (!trackingInterrupted) return;
+        event.stopImmediatePropagation();
+        sendMouse(32 + (event.shiftKey ? 4 : 0), at);
+      }, { capture: true, signal });
+    }
+    document.addEventListener('mouseup', (event) => {
+      if (event.button !== 0) return;
+      if (trackingInterrupted) {
+        event.stopImmediatePropagation();
+        const at = cell(event) || lastCell;
+        const modifiers = event.shiftKey ? 4 : 0;
+        if (at !== lastCell) sendMouse(32 + modifiers, at);
+        sendMouse(modifiers, at, 'm');
+      } else if (local && activeId === sessionId) {
+        const text = term.getSelection();
+        if (text) window.hangar.copyText(text);
+        else if (press.altKey && !press.metaKey && !press.shiftKey && press.detail === 1
+          && Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) <= 3
+          && !terminalScrollStates.get(sessionId)?.inCopyMode) {
+          optionClickMove(sessionId, term, event);
+        }
+      }
+      stop();
+      scheduleTerminalScrollStateRefresh(sessionId);
+    }, { capture: true, signal });
+    window.addEventListener('blur', () => {
+      if (trackingInterrupted) sendMouse(press.shiftKey ? 4 : 0, lastCell, 'm');
+      stop();
+    }, { signal, once: true });
+  }, true);
+  return () => stop?.();
+}
+
 /**
  * xterm 6 reduces every wheel event sent through a mouse protocol to one
  * up/down report, even when consumeWheelEvent() measured several rows. tmux
@@ -1339,10 +1448,8 @@ function forwardWheelToTmux(sessionId, term, event) {
   wheelRemainders.set(sessionId, remainder - wholeRows);
   if (wholeRows === 0) return false;
 
-  const col = Math.max(1, Math.min(term.cols, Math.floor((event.clientX - rect.left) / rect.width * term.cols) + 1));
-  const row = Math.max(1, Math.min(term.rows, Math.floor((event.clientY - rect.top) / rect.height * term.rows) + 1));
   const button = wholeRows < 0 ? 64 : 65; // SGR wheel up/down
-  const report = `\x1b[<${button};${col};${row}M`;
+  const report = `\x1b[<${button};${terminalMouseCell(term, rect, event)}M`;
   scheduleTerminalScrollStateRefresh(sessionId);
   window.hangar.termInput(sessionId, report.repeat(Math.abs(wholeRows)));
   return false;
@@ -1539,30 +1646,12 @@ function getTerm(sessionId) {
     event.preventDefault();
     return false;
   });
-  // Holds input until tmux has left copy mode (see onData below).
-  let inputGate = null;
   term.onData((data) => {
     const chatTitle = submittedChatTitle(sessionId, term, data);
-    const scroll = terminalScrollStates.get(sessionId);
-    // Typing or pasting while scrolled into history jumps back to the prompt
-    // first, as in Terminal.app; copy mode would otherwise run the keys as its
-    // own commands (q, g, Space, Enter) and lose them (ADR-095). Mouse and
-    // focus reports are not typing and leave the viewport alone.
-    const isTerminalReport = data.startsWith('\x1b[<') || data.startsWith('\x1b[M')
-      || data === '\x1b[I' || data === '\x1b[O';
-    if (scroll?.inCopyMode && !isTerminalReport) {
-      updateCopyModeBadge(sessionId, { inCopyMode: false, scrollPosition: 0 });
-      const gate = window.hangar.scrollTerminalToBottom(sessionId)
-        .then((next) => updateCopyModeBadge(sessionId, next))
-        .catch(() => {});
-      inputGate = gate;
-      gate.then(() => { if (inputGate === gate) inputGate = null; });
-    } else if (scroll?.inCopyMode) {
+    if (terminalScrollStates.get(sessionId)?.inCopyMode) {
       scheduleTerminalScrollStateRefresh(sessionId);
     }
-    const send = () => window.hangar.termInput(sessionId, data, chatTitle);
-    if (inputGate) inputGate.then(send);
-    else send();
+    window.hangar.termInput(sessionId, data, chatTitle);
   });
   // Dropping files types their shell-escaped paths, as Terminal.app does: one
   // paste, a trailing space, no Return. A paste rather than keystrokes keeps
@@ -1601,24 +1690,7 @@ function getTerm(sessionId) {
       event.stopImmediatePropagation();
     }, true);
   }
-  // An Option-click positions the cursor; an Option-drag still selects.
-  let optionPress = null;
-  el.addEventListener('mousedown', (event) => {
-    optionPress = event.button === 0 && event.altKey && !event.metaKey && !event.ctrlKey
-      && !event.shiftKey && event.detail === 1 ? { x: event.clientX, y: event.clientY } : null;
-  }, true);
-  el.addEventListener('mouseup', (event) => {
-    const press = optionPress;
-    optionPress = null;
-    if (!press || Math.hypot(event.clientX - press.x, event.clientY - press.y) > 3 || term.hasSelection()) return;
-    if (terminalScrollStates.get(sessionId)?.inCopyMode) return;
-    optionClickMove(sessionId, term, event);
-  }, true);
-  // Drags and double/triple-clicks can enter copy mode without scrolling.
-  // Refresh the badge so Escape and typing know the pane is holding a selection.
-  el.addEventListener('mouseup', (event) => {
-    if (event.button === 0) scheduleTerminalScrollStateRefresh(sessionId);
-  }, true);
+  const stopSelectionGesture = trackTerminalSelection(sessionId, term, el);
   el.addEventListener('contextmenu', (event) => {
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -1629,7 +1701,7 @@ function getTerm(sessionId) {
       .catch((err) => showError(`Could not open terminal menu: ${err.message}`));
   }, { capture: true });
 
-  const entry = { term, fit, el };
+  const entry = { term, fit, el, stopSelectionGesture };
   terms.set(sessionId, entry);
   return entry;
 }
@@ -1764,12 +1836,11 @@ window.hangar.onTermContextAction(({ sessionId, action, linkUrl }) => {
   if (!entry) return;
 
   if (action === 'copy') {
-    copyTerminalSelection(sessionId);
+    terminalEditActions.copy(sessionId, entry.term);
   } else if (action === 'paste') {
-    const text = window.hangar.readClipboardText();
-    if (text) entry.term.paste(text);
+    terminalEditActions.paste(sessionId, entry.term);
   } else if (action === 'select-all') {
-    entry.term.selectAll();
+    terminalEditActions.selectAll(sessionId, entry.term);
   } else if (action === 'clear') {
     clearTerminal(sessionId);
   } else if (action === 'open-link' && linkUrl) {
@@ -2064,10 +2135,94 @@ function addDetail(list, title, value, className = '') {
   list.append(key, text);
 }
 
+let inspectorView = 'details';
+
+const filesResizer = $('#files-resizer');
+const filesWidthKey = 'hangar.filesWidth';
+const filesMinWidth = Number(filesResizer.getAttribute('aria-valuemin'));
+const filesMaxWidth = Number(filesResizer.getAttribute('aria-valuemax'));
+const filesDefaultWidth = Number(filesResizer.getAttribute('aria-valuenow'));
+let filesWidth = filesDefaultWidth;
+
+function setFilesWidth(percent) {
+  filesWidth = Math.max(filesMinWidth, Math.min(filesMaxWidth, Math.round(percent)));
+  $('#inspector').style.setProperty('--files-width', `${filesWidth}%`);
+  filesResizer.setAttribute('aria-valuenow', String(filesWidth));
+  filesResizer.setAttribute('aria-valuetext', `${filesWidth}% of workspace`);
+}
+
+function saveFilesWidth() {
+  try { localStorage.setItem(filesWidthKey, String(filesWidth)); } catch {}
+}
+
+try {
+  const saved = Number(localStorage.getItem(filesWidthKey));
+  if (saved >= filesMinWidth && saved <= filesMaxWidth) setFilesWidth(saved);
+} catch {}
+
+let filesDragOffset = 0;
+filesResizer.addEventListener('pointerdown', (event) => {
+  if (!event.isPrimary || event.button !== 0) return;
+  event.preventDefault();
+  filesResizer.focus({ preventScroll: true });
+  filesDragOffset = $('#inspector').getBoundingClientRect().left - event.clientX;
+  filesResizer.setPointerCapture(event.pointerId);
+  filesResizer.classList.add('is-resizing');
+});
+
+filesResizer.addEventListener('pointermove', (event) => {
+  if (!filesResizer.hasPointerCapture(event.pointerId)) return;
+  const { right, width } = $('#workspace').getBoundingClientRect();
+  if (width) setFilesWidth(100 * (right - event.clientX - filesDragOffset) / width);
+});
+
+filesResizer.addEventListener('lostpointercapture', () => {
+  filesResizer.classList.remove('is-resizing');
+  saveFilesWidth();
+});
+
+filesResizer.addEventListener('keydown', (event) => {
+  const widths = { ArrowLeft: filesWidth + 5, ArrowRight: filesWidth - 5, Home: filesMinWidth, End: filesMaxWidth };
+  if (!Object.hasOwn(widths, event.key) || event.metaKey || event.ctrlKey || event.altKey) return;
+  event.preventDefault();
+  setFilesWidth(widths[event.key]);
+  saveFilesWidth();
+});
+
+filesResizer.addEventListener('dblclick', () => {
+  setFilesWidth(filesDefaultWidth);
+  saveFilesWidth();
+});
+
+for (const view of ['details', 'files']) {
+  $(`#inspector-${view}-view`).onclick = () => {
+    inspectorView = view;
+    refreshSessionInspector();
+  };
+}
+
+$('#topbar-files').onclick = () => {
+  inspectorView = $('#topbar-files').getAttribute('aria-pressed') === 'true' ? 'details' : 'files';
+  setInspectorVisible(true);
+};
+
 function refreshSessionInspector() {
   const session = state.sessions.find((s) => s.id === activeId);
+  const project = state.projects.find((p) => p.id === session?.projectId);
   const selectedPort = portsView && portRows.find((r) => portKey(r) === selectedPortKey);
-  $('#session-inspector').hidden = portsView || !session;
+  const showSession = !portsView && !!session;
+  const showFiles = showSession && inspectorView === 'files';
+  const inspectorOpen = !document.body.classList.contains('inspector-hidden');
+  $('#topbar-files').hidden = !showSession;
+  $('#topbar-files').setAttribute('aria-pressed', String(showFiles && inspectorOpen));
+  filesResizer.hidden = !showFiles || !inspectorOpen;
+  $('#inspector-views').hidden = !showSession;
+  $('#inspector-details-view').setAttribute('aria-pressed', String(!showFiles));
+  $('#inspector-files-view').setAttribute('aria-pressed', String(showFiles));
+  $('#session-inspector').hidden = !showSession || showFiles;
+  $('#inspector').classList.toggle('files-mode', showFiles);
+  projectFiles.update(session?.id, session?.worktreePath || project?.path || session?.launchPath,
+    showFiles, inspectorOpen);
   $('#port-inspector').hidden = !portsView;
   $('#inspector-empty').classList.toggle('hidden', portsView || !!session);
   if (portsView) { renderPortInspector(selectedPort); return; }
@@ -2079,7 +2234,6 @@ function refreshSessionInspector() {
   status.dataset.sessionId = session.id;
   const details = $('#inspector-session-details'); details.replaceChildren();
   const agent = state.agents[session.agentId] || {};
-  const project = state.projects.find((p) => p.id === session.projectId);
   addDetail(details, 'Agent', agent.label || session.agentId);
   addDetail(details, 'State', observedStatus(session));
   addDetail(details, 'Created', session.createdAt ? new Date(session.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Not recorded');
@@ -2192,11 +2346,12 @@ function renderStoppedSession(session) {
 }
 
 function setInspectorVisible(visible) {
-  const hadFocus = $('#inspector').contains(document.activeElement);
+  const hadFocus = $('#inspector').contains(document.activeElement) || document.activeElement === filesResizer;
   document.body.classList.toggle('inspector-hidden', !visible);
   $('#inspector-toggle').setAttribute('aria-expanded', String(visible));
   if (!visible && hadFocus) $('#inspector-toggle').focus();
   try { localStorage.setItem('hangar.inspectorHidden', visible ? '0' : '1'); } catch {}
+  refreshSessionInspector();
   scheduleRefit();
 }
 
@@ -2840,7 +2995,9 @@ function showPorts() {
 
 function renderPorts() {
   const body = $('#ports-body');
-  const focusedKey = body.contains(document.activeElement) ? document.activeElement.dataset.portKey : null;
+  const focusedRow = body.contains(document.activeElement) ? document.activeElement.closest('.port-row') : null;
+  const focusedKey = focusedRow?.dataset.portKey;
+  const focusedStop = document.activeElement.matches('.port-stop');
   const scrollTop = body.scrollTop;
   body.replaceChildren();
   const query = $('#ports-filter').value.trim().toLowerCase();
@@ -2917,7 +3074,11 @@ function renderPorts() {
     body.append(empty);
   }
   body.scrollTop = scrollTop;
-  if (focusedKey) [...body.querySelectorAll('.port-row')].find((r) => r.dataset.portKey === focusedKey)?.focus({ preventScroll: true });
+  if (focusedKey) {
+    const row = [...body.querySelectorAll('.port-row')].find((r) => r.dataset.portKey === focusedKey);
+    const stop = focusedStop && row?.querySelector('.port-stop:not(:disabled)');
+    (stop || row)?.focus({ preventScroll: true });
+  }
   const scanMessage = $('#ports-scan-message');
   scanMessage.hidden = !portsError;
   scanMessage.textContent = portsError ? `Could not inspect ports: ${portsError}.${portsCheckedAt ? ' Showing the last successful scan; it may be out of date.' : ' Listening ports could not be determined.'}` : '';
@@ -3002,6 +3163,7 @@ async function confirmCloseProjectSessions(projectId) {
 
 async function terminateSession(dyingId) {
   closingSessions.add(dyingId);
+  terms.get(dyingId)?.stopSelectionGesture();
   try {
     try {
       await window.hangar.termClose(dyingId);
@@ -3221,6 +3383,8 @@ function openSwitcher() {
 }
 
 function closeSwitcher() {
+  clearTimeout(searchDebounce);
+  currentSearchToken++;
   hideIdentityDetail();
   $('#switcher').hidden = true;
   if (switcherFromSidebar && !document.body.classList.contains('sidebar-collapsed')) {
@@ -3232,7 +3396,8 @@ function closeSwitcher() {
   }
 }
 
-function updateSwitcher(query) {
+function updateSwitcher(query, debounceScrollback = false) {
+  clearTimeout(searchDebounce);
   const q = query.toLowerCase().trim();
   const token = ++currentSearchToken;
 
@@ -3254,7 +3419,8 @@ function updateSwitcher(query) {
       snoozed: !!meta.snoozed,
       stale: !s.pending && !!meta.stale,
       waiting: !s.pending && isWaitingStatus(s.id),
-      haystack: `${sessionDisplayName(s)} ${s.note ?? ''} ${agent.label} ${project?.name ?? ''} ${s.tmuxName}`.toLowerCase(),
+      haystack: [sessionDisplayName(s), s.note, agent.label, project?.name,
+        project?.path, s.launchPath, s.worktreePath, s.tmuxName].filter(Boolean).join(' ').toLowerCase(),
     };
   });
 
@@ -3286,8 +3452,8 @@ function updateSwitcher(query) {
   renderSwitcher();
 
   if (q.length >= 2) {
-    window.hangar.searchScrollback(q).then((searchResults) => {
-      if (token !== currentSearchToken) return;
+    const search = () => window.hangar.searchScrollback(q).then((searchResults) => {
+      if (token !== currentSearchToken || $('#switcher').hidden) return;
       // Show snippet matches even for sessions whose name already matched (Finding 4.13)
       for (const res of searchResults) {
         if (!res.matches || res.matches.length === 0) continue;
@@ -3316,6 +3482,10 @@ function updateSwitcher(query) {
       }
       renderSwitcher();
     }).catch(() => {});
+    // Filter saved session details immediately; only terminal capture waits
+    // for a pause in typing. Enter must target the query currently displayed.
+    if (debounceScrollback) searchDebounce = setTimeout(search, 150);
+    else search();
   }
 }
 
@@ -3399,15 +3569,13 @@ function renderSwitcher() {
 }
 
 $('#switcher-input').addEventListener('input', (e) => {
-  const val = e.target.value;
-  clearTimeout(searchDebounce);
-  searchDebounce = setTimeout(() => updateSwitcher(val), 150);
+  updateSwitcher(e.target.value, true);
 });
 
 $('#switcher-input').addEventListener('keydown', (e) => {
   if (e.key === 'ArrowDown') {
     e.preventDefault();
-    swIndex = Math.min(swIndex + 1, swItems.length - 1);
+    swIndex = Math.max(0, Math.min(swIndex + 1, swItems.length - 1));
     renderSwitcher();
   } else if (e.key === 'ArrowUp') {
     e.preventDefault();
@@ -3740,16 +3908,34 @@ function updateHandoffInfo() {
     const lines = textarea.value ? textarea.value.split('\n').length : 0;
     infoEl.textContent = `${lines} lines · ${chars} characters`;
   }
+  if (currentHandoffRawData && textarea) {
+    const edited = textarea.value !== handoffGeneratedText;
+    const checkbox = $('#handoff-include-scrollback');
+    checkbox.disabled = !handoffOutputAvailable || edited;
+    if (handoffOutputAvailable && edited) checkbox.setAttribute('aria-describedby', 'handoff-edit-hint');
+    else checkbox.removeAttribute('aria-describedby');
+    $('#handoff-edit-hint').hidden = !handoffOutputAvailable || !edited;
+  }
 }
 
 let handoffModalOpener = null;
+let handoffRequest = 0;
+let handoffGeneratedText = '';
+let handoffOutputAvailable = false;
+let handoffIncludesOutput = true;
 
 async function openHandoffModal(sessionId) {
   const modal = $('#handoff-modal');
   if (!modal) return;
 
+  const request = ++handoffRequest;
   activeHandoffSessionId = sessionId;
   currentHandoffRawData = null;
+  handoffGeneratedText = '';
+  handoffOutputAvailable = false;
+  handoffIncludesOutput = true;
+  $('#handoff-edit-hint').hidden = true;
+  $('#handoff-include-scrollback').removeAttribute('aria-describedby');
 
   const badgeEl = $('#handoff-session-badge');
   const indicatorEl = $('#handoff-status-indicator');
@@ -3777,7 +3963,7 @@ async function openHandoffModal(sessionId) {
 
   try {
     const data = await window.hangar.getSessionHandoff(sessionId);
-    if (activeHandoffSessionId !== sessionId) return;
+    if (request !== handoffRequest || activeHandoffSessionId !== sessionId) return;
 
     currentHandoffRawData = data;
 
@@ -3806,13 +3992,16 @@ async function openHandoffModal(sessionId) {
 
     if (textarea) {
       textarea.value = formatHandoffText(data, checkbox ? checkbox.checked : true);
+      handoffGeneratedText = textarea.value;
       textarea.disabled = false;
       textarea.focus();
     }
+    handoffOutputAvailable = !!checkbox && !checkbox.disabled;
+    handoffIncludesOutput = !!checkbox?.checked;
     if (copyBtn) copyBtn.disabled = false;
     updateHandoffInfo();
   } catch (err) {
-    if (activeHandoffSessionId !== sessionId) return;
+    if (request !== handoffRequest || activeHandoffSessionId !== sessionId) return;
     if (indicatorEl) indicatorEl.textContent = `Failed to generate handoff: ${err.message}`;
     if (textarea) {
       textarea.value = `Error generating handoff: ${err.message}`;
@@ -3823,6 +4012,7 @@ async function openHandoffModal(sessionId) {
 }
 
 function closeHandoffModal() {
+  handoffRequest++;
   const modal = $('#handoff-modal');
   if (modal) modal.hidden = true;
   activeHandoffSessionId = null;
@@ -3841,7 +4031,13 @@ $('#handoff-include-scrollback')?.addEventListener('change', (e) => {
   if (!currentHandoffRawData) return;
   const textarea = $('#handoff-text');
   if (textarea) {
+    if (!handoffOutputAvailable || textarea.value !== handoffGeneratedText) {
+      e.target.checked = handoffIncludesOutput;
+      return;
+    }
     textarea.value = formatHandoffText(currentHandoffRawData, e.target.checked);
+    handoffGeneratedText = textarea.value;
+    handoffIncludesOutput = e.target.checked;
     updateHandoffInfo();
   }
 });

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.7.0] — 2026-12-01
+
+### Added
+
+- Open **Files** from the terminal toolbar to browse the active project's files or its Git worktree. Resize the inspector to read syntax-highlighted source, preview images, or play local videos alongside the terminal.
+
+### Changed
+
+- Updated the Dock, menu bar, and welcome screen with the lavender CliHanger identity. The README includes new screenshots of the welcome screen, file preview, and port attribution.
+
+### Fixed
+
+- Improved macOS terminal selection, copying, and pasting, including typing after a selection.
+- Fixed session search reopening with stale results, project path matching, and keyboard focus in Listening Ports.
+- Preserved edited handoff previews and cleared stale terminal search results.
+- Closing a worktree session now reports cleanup errors and keeps the sidebar in sync.
+
 ## [0.6.1] — 2026-11-02
 
 ### Changed

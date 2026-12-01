@@ -260,7 +260,7 @@ async function killSession(sessionId) {
       } catch (err) {
         console.error('Failed to remove git worktree cleanly:', err.message);
         const out = fullState();
-        out.lastWarning = `Session removed; worktree kept — it has uncommitted changes at ${session.worktreePath}`;
+        out.lastWarning = `Session removed; could not remove worktree at ${session.worktreePath}: ${err.message}`;
         return out;
       }
     }
@@ -290,7 +290,7 @@ async function killSession(sessionId) {
         await execGit(['worktree', 'remove', session.worktreePath], rootPath);
       } catch (err) {
         console.error('Failed to remove git worktree cleanly:', err.message);
-        worktreeWarning = `Session killed; worktree kept — it has uncommitted changes at ${session.worktreePath}`;
+        worktreeWarning = `Session killed; could not remove worktree at ${session.worktreePath}: ${err.message}`;
       }
     }
   }

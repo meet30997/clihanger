@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; style-src 'self' 'unsafe-inline';" />
+        content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' hangar-media:; media-src hangar-media:;" />
   <link rel="stylesheet" href="../../node_modules/@fontsource-variable/inter/index.css" />
   <link rel="stylesheet" href="../../node_modules/@fontsource-variable/jetbrains-mono/index.css" />
   <link rel="stylesheet" href="../../node_modules/@xterm/xterm/css/xterm.css" />
@@ -63,6 +63,7 @@
             <span class="btn-icon" aria-hidden="true"></span>
 
           </button>
+          <button id="topbar-files" class="icon-button" title="Project Files" aria-label="Project Files" aria-pressed="false" aria-controls="project-files" hidden></button>
           <button id="inspector-toggle" class="icon-button" title="Toggle inspector" aria-label="Toggle inspector" aria-expanded="true"></button>
         </div>
         <div id="ports-toolbar" hidden>
@@ -87,7 +88,7 @@
         <div id="empty" class="hidden">
           <div class="welcome-layout">
           <div class="empty-card">
-            <img class="welcome-mark" src="app-icon.png" width="112" height="48" alt="" />
+            <img class="welcome-mark" src="app-icon.png" width="64" height="64" alt="" />
             <h1 class="empty-title">A home for your CLI work.</h1>
             <p class="empty-desc">Keep your terminals and coding agents together, organized by project.</p>
             <button id="empty-add-project" class="btn-primary">Choose Project Folder…</button>
@@ -133,7 +134,27 @@
         <div id="ports-body" role="list" aria-label="Listening processes"></div>
         <footer id="ports-footer"></footer>
       </section>
+      <div id="files-resizer" role="separator" tabindex="0" aria-label="Files width" aria-orientation="vertical"
+        aria-controls="project-files" aria-valuemin="25" aria-valuemax="75" aria-valuenow="50" hidden></div>
       <aside id="inspector" aria-label="Inspector">
+        <div id="inspector-views" class="segmented" role="group" aria-label="Session inspector view" hidden>
+          <button id="inspector-details-view" aria-pressed="true" aria-controls="session-inspector">Details</button>
+          <button id="inspector-files-view" aria-pressed="false" aria-controls="project-files">Files</button>
+        </div>
+        <section id="project-files" aria-label="Project files" hidden>
+          <div class="files-toolbar">
+            <button id="files-back" class="text-button" hidden>Back to Files</button>
+            <span id="files-location"></span>
+            <button id="files-refresh" class="text-button">Refresh</button>
+          </div>
+          <div id="files-tree-scroll" class="files-scroll">
+            <ul id="files-tree" aria-label="Project folders and files"></ul>
+          </div>
+          <div id="files-preview" class="files-scroll" role="region" aria-label="File preview" tabindex="0" hidden>
+            <p id="files-preview-status" role="status" hidden></p>
+            <pre id="files-source" hidden></pre>
+          </div>
+        </section>
         <div id="session-inspector">
           <section class="inspector-section">
             <h2>Session</h2>
@@ -274,7 +295,7 @@
             <div><dt>Close a dialog or search</dt><dd><kbd>esc</kbd></dd></div>
           </dl></section>
         </div>
-        <p class="help-key-note">Dragging, double-clicking or triple-clicking terminal text copies it when you release, as in other terminals. Option-drag selects text locally when a CLI handles mouse input; copy that with <kbd>⌘C</kbd> or right-click → Copy. With no active terminal, <kbd>⌘K</kbd> opens the session switcher.</p>
+        <p class="help-key-note">Drag, double-click or triple-click terminal text to copy it on release. When a CLI handles mouse input, hold Option to select and copy terminal text. With no active terminal, <kbd>⌘K</kbd> opens the session switcher.</p>
       </section>
     </div>
     <footer class="help-footer"><span>⌘ Command <span aria-hidden="true">·</span> ⌥ Option <span aria-hidden="true">·</span> ⇧ Shift <span aria-hidden="true">·</span> ⌃ Control</span><button id="help-done" class="btn-secondary">Done</button></footer>
@@ -285,7 +306,7 @@
     <div id="switcher-box">
       <div id="switcher-input-wrap">
         <span id="switcher-search-icon" class="icon-slot" aria-hidden="true"></span>
-        <input id="switcher-input" placeholder="Jump to session or project (⌘P)…" autocomplete="off" aria-label="Search sessions" />
+        <input id="switcher-input" placeholder="Search sessions, projects, or paths (⌘P)…" autocomplete="off" aria-label="Search sessions, projects, or paths" />
       </div>
       <div id="switcher-results" role="listbox"></div>
       <div id="switcher-footer">
@@ -345,6 +366,7 @@
           <span>Include terminal output (full scrollback)</span>
         </label>
         <span id="handoff-status-indicator" class="handoff-status-text"></span>
+        <span id="handoff-edit-hint" class="handoff-status-text" hidden>Output choice is locked to protect your edits. Reopen the preview to change it.</span>
       </div>
       <div class="handoff-editor-wrap">
         <textarea id="handoff-text" spellcheck="false" placeholder="Generating handoff context…"></textarea>
@@ -405,6 +427,7 @@
   <script src="../../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
   <script src="../../node_modules/@xterm/addon-web-links/lib/addon-web-links.js"></script>
   <script src="../../node_modules/@xterm/addon-unicode-graphemes/lib/addon-unicode-graphemes.js"></script>
+  <script src="project-files.js"></script>
   <script src="app.js"></script>
   <script src="settings.js"></script>
 </body>
