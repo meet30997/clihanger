@@ -31,6 +31,7 @@
       </div>
       <footer id="sidebar-footer">
         <button id="add-project" class="icon-button" title="Add project (⌘O)" aria-label="Add project"></button>
+        <button id="new-terminal" class="icon-button" title="New terminal in ~ (⌘T)" aria-label="New terminal in home folder"></button>
         <button id="sidebar-search" class="icon-button" title="Find a session (⌘P)" aria-label="Find a session (⌘P)"><span class="icon-slot" aria-hidden="true"></span></button>
         <span id="running-count">0 running</span>
         <button id="sidebar-more" class="icon-button" title="More" aria-label="More" popovertarget="sidebar-menu" aria-haspopup="menu" aria-controls="sidebar-menu" aria-expanded="false"><span class="icon-slot" aria-hidden="true"></span></button>
@@ -91,7 +92,10 @@
             <img class="welcome-mark" src="app-icon.png" width="64" height="64" alt="" />
             <h1 class="empty-title">A home for your CLI work.</h1>
             <p class="empty-desc">Keep your terminals and coding agents together, organized by project.</p>
-            <button id="empty-add-project" class="btn-primary">Choose Project Folder…</button>
+            <div class="empty-actions">
+              <button id="empty-add-project" class="btn-primary">Choose Project Folder…</button>
+              <button id="empty-open-terminal" class="btn-secondary">Open Terminal in ~</button>
+            </div>
             <button id="empty-help" class="text-button" aria-haspopup="dialog">Learn how CliHanger works</button>
           </div>
           <aside id="welcome-ready" aria-label="Workspace setup">
@@ -134,13 +138,40 @@
         <div id="ports-body" role="list" aria-label="Listening processes"></div>
         <footer id="ports-footer"></footer>
       </section>
-      <div id="files-resizer" role="separator" tabindex="0" aria-label="Files width" aria-orientation="vertical"
-        aria-controls="project-files" aria-valuemin="25" aria-valuemax="75" aria-valuenow="50" hidden></div>
+      <div id="files-resizer" role="separator" tabindex="0" aria-label="Inspector width" aria-orientation="vertical"
+        aria-controls="inspector" aria-valuemin="25" aria-valuemax="75" aria-valuenow="50" hidden></div>
       <aside id="inspector" aria-label="Inspector">
         <div id="inspector-views" class="segmented" role="group" aria-label="Session inspector view" hidden>
           <button id="inspector-details-view" aria-pressed="true" aria-controls="session-inspector">Details</button>
           <button id="inspector-files-view" aria-pressed="false" aria-controls="project-files">Files</button>
+          <button id="inspector-changes-view" aria-pressed="false" aria-controls="git-changes">Changes</button>
         </div>
+        <section id="git-changes" aria-label="Git changes" hidden>
+          <div class="files-toolbar">
+            <span id="git-changes-location"></span>
+            <button id="git-changes-refresh" class="text-button">Refresh</button>
+          </div>
+          <div id="git-compare" class="segmented" role="group" aria-label="Compare against">
+            <button data-scope="uncommitted" aria-pressed="true" title="Everything not yet committed, against HEAD">Uncommitted</button>
+            <button data-scope="session" aria-pressed="false" title="Changes since this session started, including its commits">This session</button>
+            <button data-scope="branch" aria-pressed="false">Branch</button>
+          </div>
+          <div id="git-changes-summary">
+            <span id="git-changes-count" role="status"></span>
+            <button id="git-collapse-all" class="text-button" hidden>Collapse All</button>
+          </div>
+          <p id="git-changes-status" role="status"></p>
+          <div id="git-review" class="files-scroll" role="region" aria-label="Line changes" tabindex="0">
+            <ul id="git-changes-list" aria-label="Changed files"></ul>
+            <div id="git-diff"></div>
+          </div>
+          <footer id="git-comments-bar" hidden>
+            <span id="git-comments-count"></span>
+            <button id="git-comments-clear" class="text-button">Clear</button>
+            <button id="git-comments-insert" class="text-button" title="Type the comments into the agent's prompt without submitting">Insert</button>
+            <button id="git-comments-send" class="btn-sm btn-primary" title="Submit the comments to the agent (⌘↩)">Send to Agent</button>
+          </footer>
+        </section>
         <section id="project-files" aria-label="Project files" hidden>
           <div class="files-toolbar">
             <button id="files-back" class="text-button" hidden>Back to Files</button>
@@ -160,6 +191,10 @@
             <h2>Session</h2>
             <dl id="inspector-session-details"></dl>
             <button id="inspector-rename" class="text-button">Rename Session…</button>
+          </section>
+          <section class="inspector-section" id="inspector-changes-section" hidden>
+            <h2>Changes</h2>
+            <button id="inspector-changes" class="text-button"></button>
           </section>
           <section class="inspector-section" id="inspector-note-section">
             <h2>Note</h2>
@@ -271,10 +306,12 @@
         <div class="help-shortcut-grid">
           <section><h2>Workspace</h2><dl class="help-shortcuts">
             <div><dt>Add project</dt><dd><kbd>⌘O</kbd></dd></div>
+            <div><dt>New terminal in home folder (~)</dt><dd><kbd>⌘T</kbd></dd></div>
             <div><dt>New session in current project</dt><dd><kbd>⇧⌘N</kbd></dd></div>
             <div><dt>Find a session</dt><dd><kbd>⌘P</kbd></dd></div>
             <div><dt>Jump to session in sidebar order</dt><dd><kbd>⌘1–9</kbd></dd></div>
             <div><dt>Next waiting session</dt><dd><kbd>⇧⌘J</kbd></dd></div>
+            <div><dt>Show or hide Changes</dt><dd><kbd>⇧⌘D</kbd></dd></div>
             <div><dt>Show or hide sidebar</dt><dd><kbd>⌘B</kbd></dd></div>
             <div><dt>Open agent settings</dt><dd><kbd>⌘,</kbd></dd></div>
             <div><dt>Save changes in Settings</dt><dd><kbd>⌘S</kbd></dd></div>
@@ -391,6 +428,8 @@
     <div class="ctx-item" role="menuitem" tabindex="-1" id="ctx-kill">Close Session</div>
   </div>
 
+  <div id="path-menu" hidden role="menu" aria-label="File actions"></div>
+
   <!-- Status Explanation Inspection Card (F4) -->
   <div id="status-popover" class="hidden" role="tooltip" aria-hidden="true">
     <div class="popover-header">
@@ -428,6 +467,7 @@
   <script src="../../node_modules/@xterm/addon-web-links/lib/addon-web-links.js"></script>
   <script src="../../node_modules/@xterm/addon-unicode-graphemes/lib/addon-unicode-graphemes.js"></script>
   <script src="project-files.js"></script>
+  <script src="git-changes.js"></script>
   <script src="app.js"></script>
   <script src="settings.js"></script>
 </body>

@@ -1,8 +1,10 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
+const { gitBin, GIT_MISSING } = require('./git-bin');
 const { stripVTControlCharacters } = require('util');
 const t = require('./tmux');
 const store = require('./store');
@@ -120,7 +122,9 @@ function moveSession(sessionId, beforeSessionId) {
 
 function execGit(args, cwd) {
   return new Promise((resolve, reject) => {
-    execFile('git', args, { cwd, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const git = gitBin();
+    if (!git) return reject(new Error(GIT_MISSING));
+    execFile(git, args, { cwd, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return reject(new Error((stderr || '').trim() || err.message));
       resolve(stdout.trim());
     });
@@ -158,43 +162,66 @@ async function createSession({
   command: customCommand,
 }) {
   const state = store.load();
-  const project = state.projects.find((p) => p.id === projectId);
-  if (!project) throw new Error('Project not found');
-
   const agent = loadAgents()[agentId];
   if (!agent) throw new Error(`Unknown agent: ${agentId}`);
 
-  let launchPath = project.path;
+  const resolvedProjectId = projectId == null ? null : projectId;
+  let project = null;
+  let launchPath;
   let worktreePath = null;
 
-  if (branch && typeof branch === 'string' && branch.trim()) {
-    const branchName = branch.trim();
-    const worktreeSlug = t.slugify(branchName);
-    const worktreeDir = path.join(project.path, '.hangar-worktrees', worktreeSlug);
+  if (resolvedProjectId === null) {
+    if (agent.kind !== 'shell') {
+      throw new Error('Only plain terminal sessions can be opened without a project');
+    }
+    if (branch && typeof branch === 'string' && branch.trim()) {
+      throw new Error('Git worktrees require a project');
+    }
+    if (customLaunchPath && typeof customLaunchPath === 'string') {
+      if (!fs.existsSync(customLaunchPath) || !fs.statSync(customLaunchPath).isDirectory()) {
+        throw new Error(`Directory does not exist: ${customLaunchPath}`);
+      }
+      launchPath = customLaunchPath;
+    } else {
+      launchPath = os.homedir();
+      if (!launchPath || !fs.existsSync(launchPath) || !fs.statSync(launchPath).isDirectory()) {
+        throw new Error(`Home directory does not exist: ${launchPath || 'unknown'}`);
+      }
+    }
+  } else {
+    project = state.projects.find((p) => p.id === resolvedProjectId);
+    if (!project) throw new Error('Project not found');
+    launchPath = project.path;
 
-    try {
-      await execGit(['rev-parse', '--is-inside-work-tree'], project.path);
-      await execGit(['rev-parse', '--verify', 'HEAD'], project.path);
-
-      ensureGitExclude(project.path);
-      fs.mkdirSync(path.join(project.path, '.hangar-worktrees'), { recursive: true });
+    if (branch && typeof branch === 'string' && branch.trim()) {
+      const branchName = branch.trim();
+      const worktreeSlug = t.slugify(branchName);
+      const worktreeDir = path.join(project.path, '.hangar-worktrees', worktreeSlug);
 
       try {
-        await execGit(['worktree', 'add', '-b', branchName, worktreeDir, 'HEAD'], project.path);
-      } catch (e) {
-        // If branch already exists, checkout existing branch
-        await execGit(['worktree', 'add', worktreeDir, branchName], project.path);
+        await execGit(['rev-parse', '--is-inside-work-tree'], project.path);
+        await execGit(['rev-parse', '--verify', 'HEAD'], project.path);
+
+        ensureGitExclude(project.path);
+        fs.mkdirSync(path.join(project.path, '.hangar-worktrees'), { recursive: true });
+
+        try {
+          await execGit(['worktree', 'add', '-b', branchName, worktreeDir, 'HEAD'], project.path);
+        } catch (e) {
+          // If branch already exists, checkout existing branch
+          await execGit(['worktree', 'add', worktreeDir, branchName], project.path);
+        }
+        launchPath = worktreeDir;
+        worktreePath = worktreeDir;
+      } catch (err) {
+        throw new Error(`Failed to create git worktree for "${branchName}": ${err.message}`);
       }
-      launchPath = worktreeDir;
-      worktreePath = worktreeDir;
-    } catch (err) {
-      throw new Error(`Failed to create git worktree for "${branchName}": ${err.message}`);
+    } else if (customLaunchPath && typeof customLaunchPath === 'string') {
+      if (!fs.existsSync(customLaunchPath)) {
+        throw new Error(`Directory does not exist: ${customLaunchPath}`);
+      }
+      launchPath = customLaunchPath;
     }
-  } else if (customLaunchPath && typeof customLaunchPath === 'string') {
-    if (!fs.existsSync(customLaunchPath)) {
-      throw new Error(`Directory does not exist: ${customLaunchPath}`);
-    }
-    launchPath = customLaunchPath;
   }
 
   let commandToRun = applyLaunchOptions(agent);
@@ -224,7 +251,7 @@ async function createSession({
   const fresh = store.load();
   fresh.sessions.push({
     id: sessionId,
-    projectId,
+    projectId: resolvedProjectId,
     agentId,
     tmuxName,
     title: sessionTitle,
@@ -564,14 +591,18 @@ async function searchScrollback(query) {
  * tmux session the first time it is opened.
  *
  * `launchPath` is resolved here, while the project is still known, so a session
- * whose project is removed later can still be started. A session with no project
- * and no worktree has no directory to name, so it is dropped rather than guessed
- * at. Synchronous on purpose: this runs inside `before-quit`.
+ * whose project is removed later can still be started. Unassigned plain-shell
+ * sessions (`projectId === null` and `kind === 'shell'`) are dropped on quit
+ * because they have no conversation history to resume. A session with no
+ * project and no worktree has no directory to name, so it is dropped rather
+ * than guessed at. Synchronous on purpose: this runs inside `before-quit`.
  */
 function parkSessions() {
   const state = store.load();
+  const agents = loadAgents();
   state.sessions = state.sessions
     .map((s) => {
+      if (s.projectId == null && agents[s.agentId]?.kind === 'shell') return null;
       const project = state.projects.find((p) => p.id === s.projectId);
       const launchPath = s.launchPath || s.worktreePath || project?.path || null;
       if (!launchPath) return null;

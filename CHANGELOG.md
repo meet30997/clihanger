@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.0] — 2026-12-05
+
+### Added
+
+- **Review what your agent changed.** Open **Changes** in the right inspector (⇧⌘D) to see every changed file as a stacked, syntax-coloured line diff. Compare against **Uncommitted**, **This session** (everything since the session started, commits included), or **Branch** (since the branch left main).
+- **Send review comments to the agent.** Click **+** on a diff line to leave a comment, then **Send to Agent** (⌘↩) to submit them all as one message, or **Insert** to type them into the prompt without sending. Changes is read-only: it never stages, reverts, or commits.
+- **Change counts at a glance.** Sidebar rows and session Details show `+N −M` for each session's folder, and Files marks changed paths.
+- **Path actions.** Right-click a file in Files or Changes to open it, reveal it in Finder, copy its path, or insert it into the terminal.
+- **Terminal without a project.** Press ⌘T, use the terminal button in the sidebar, or choose **Open Terminal in ~** on the welcome screen to start a shell in your home folder. These shells close when you quit.
+
+### Changed
+
+- Files hides the `.git` folder.
+
 ## [0.7.0] — 2026-12-01
 
 ### Added

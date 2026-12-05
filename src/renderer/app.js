@@ -12,6 +12,8 @@ let state = {
   appearance: DEFAULT_APPEARANCE,
 };
 let appearance = { ...DEFAULT_APPEARANCE };
+let changesSessionId = null;
+const gitSummaries = {};   // sessionId → { files, added, removed, scope } | { error }
 let activeId = null;
 const statuses = {};   // sessionId → status
 const statusMetadata = {}; // sessionId → { waitingSince, snoozed, promptKind, seen, reason, tailExcerpt }
@@ -260,6 +262,7 @@ function iconSvg(name, extraClass = '') {
 function mountStaticIcons() {
   const slots = [
     ['#add-project', 'folderPlus'],
+    ['#new-terminal', 'terminal'],
     ['#sidebar-search .icon-slot', 'search'],
     ['#sidebar-more .icon-slot', 'more'],
     ['#sidebar-help .icon-slot', 'help'],
@@ -1876,6 +1879,7 @@ window.hangar.onStatusChanged(({ sessionId, status, waitingSince, snoozed, promp
   };
   // Fine-grained update in place to avoid destroying typing/inputs (Finding 4.1)
   updateStatusDot(sessionId, status);
+  if (sessionId === changesSessionId) gitChanges.refreshControls();
   refreshAttention();
   refreshSessionInspector();
   refreshWaitingDurations();
@@ -2194,7 +2198,7 @@ filesResizer.addEventListener('dblclick', () => {
   saveFilesWidth();
 });
 
-for (const view of ['details', 'files']) {
+for (const view of ['details', 'files', 'changes']) {
   $(`#inspector-${view}-view`).onclick = () => {
     inspectorView = view;
     refreshSessionInspector();
@@ -2206,25 +2210,237 @@ $('#topbar-files').onclick = () => {
   setInspectorVisible(true);
 };
 
+const changesLocation = $('#git-changes-location');
+
+/* ---------- File path actions (Changes and Files) ---------- */
+
+const pathMenu = $('#path-menu');
+let pathMenuOpener = null;
+
+function hidePathMenu() {
+  if (pathMenu.hidden) return;
+  pathMenu.hidden = true;
+  restoreFocusFrom(pathMenu, pathMenuOpener);
+  pathMenuOpener = null;
+}
+
+/** Insert shell-quoted text into the active live terminal, as a Finder drop does. */
+function insertPathIntoTerminal(absolutePath) {
+  const session = state.sessions.find((s) => s.id === activeId);
+  const entry = terms.get(activeId);
+  if (!session || session.pending || !entry) return showError('Select a running session to insert a path.');
+  if (UNQUOTABLE_PATH.test(absolutePath)) return showError('This path has a control character and cannot be typed safely.');
+  entry.term.paste(`${shellEscapePath(absolutePath)} `);
+  entry.term.focus();
+}
+
+function showPathMenu({
+  x, y, opener, sessionId, projectId, base, relativePath, absolutePath, deleted,
+  canOpen = !deleted, canReveal = !deleted,
+}) {
+  hideContextMenu();
+  pathMenuOpener = opener || null;
+  const live = state.sessions.find((s) => s.id === activeId && !s.pending) && terms.has(activeId);
+  const items = [
+    ['Open', canOpen, async () => {
+      const result = await window.hangar.openProjectPath(sessionId, projectId, base, relativePath, 'open');
+      if (!result.ok) showError(result.error || 'Could not open this file.');
+    }],
+    ['Reveal in Finder', canReveal, async () => {
+      const result = await window.hangar.openProjectPath(sessionId, projectId, base, relativePath, 'reveal');
+      if (!result.ok) showError(result.error || 'Could not reveal this file.');
+    }],
+    ['Copy Path', !!absolutePath, () => { window.hangar.copyText(absolutePath); showToast('Path copied'); }],
+    ['Copy Relative Path', true, () => { window.hangar.copyText(relativePath); showToast('Relative path copied'); }],
+    ['Insert Path into Terminal', !!absolutePath && live, () => insertPathIntoTerminal(absolutePath)],
+  ];
+  pathMenu.replaceChildren(...items.map(([label, enabled, run]) => {
+    const item = document.createElement('div');
+    item.className = 'ctx-item';
+    item.setAttribute('role', 'menuitem');
+    item.tabIndex = -1;
+    item.textContent = label;
+    if (!enabled) {
+      item.setAttribute('aria-disabled', 'true');
+      item.style.opacity = '.45';
+    }
+    item.onclick = (event) => {
+      event.stopPropagation();
+      if (!enabled) return;
+      hidePathMenu();
+      run();
+    };
+    return item;
+  }));
+  pathMenu.hidden = false;
+  pathMenu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - pathMenu.offsetWidth - 8))}px`;
+  pathMenu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - pathMenu.offsetHeight - 8))}px`;
+  if (opener && !(x && y && opener !== document.activeElement)) pathMenu.querySelector('.ctx-item')?.focus();
+}
+
+pathMenu.addEventListener('mousedown', (event) => event.preventDefault());
+pathMenu.addEventListener('keydown', (event) => {
+  const items = [...pathMenu.querySelectorAll('.ctx-item')];
+  const index = items.indexOf(document.activeElement);
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+  } else if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    document.activeElement?.click();
+  } else if (event.key === 'Escape' || event.key === 'Tab') {
+    event.preventDefault();
+    event.stopPropagation();
+    hidePathMenu();
+  }
+});
+window.addEventListener('click', (event) => {
+  if (!pathMenu.hidden && !pathMenu.contains(event.target)) hidePathMenu();
+}, { capture: true });
+
+/* ---------- Review comments → agent ---------- */
+
+function commentTarget() {
+  const session = state.sessions.find((s) => s.id === changesSessionId);
+  const agent = session && state.agents[session.agentId];
+  if (!session || session.pending || !agent || agent.kind === 'shell' || !terms.has(session.id)) return null;
+  const current = statuses[session.id];
+  // A finished turn waits for a reply; an approval prompt is mid-turn and would
+  // read the pasted text as its answer.
+  const canSubmit = current === 'idle'
+    || (current === 'needs_input' && statusMetadata[session.id]?.promptKind === 'reply');
+  const reason = {
+    working: 'The agent is working. Insert types the comments without submitting.',
+    needs_input: 'The agent is asking a question. Answer it first, or Insert the comments.',
+    exited: 'The agent has exited.',
+  }[current];
+  return { sessionId: session.id, canSubmit, reason };
+}
+
+projectFiles.configure({ pathMenu: showPathMenu });
+
+gitChanges.configure({
+  commentTarget,
+  pathMenu: showPathMenu,
+  deliver(sessionId, text, submit) {
+    const entry = terms.get(sessionId);
+    if (!entry) return;
+    entry.term.paste(text);
+    entry.term.focus();
+    // Let the bracketed paste land before Return submits it.
+    if (submit) setTimeout(() => window.hangar.termInput(sessionId, '\r'), 150);
+    showToast(submit ? 'Comments sent to the agent' : 'Comments typed into the prompt');
+  },
+});
+
+/* ---------- Per-session change counts ---------- */
+
+let gitSummaryTimer;
+let gitSummaryGeneration = 0;
+
+function sessionDiffText(sessionId) {
+  const summary = gitSummaries[sessionId];
+  return summary && !summary.error && summary.files ? summary : null;
+}
+
+function fillSessionDiff(el, sessionId) {
+  const summary = sessionDiffText(sessionId);
+  el.hidden = !summary;
+  el.replaceChildren();
+  if (!summary) return;
+  const added = document.createElement('span');
+  added.className = 'added';
+  added.textContent = `+${summary.added}`;
+  const removed = document.createElement('span');
+  removed.className = 'removed';
+  removed.textContent = ` −${summary.removed}`;
+  el.append(added, removed);
+  el.title = `${summary.files} file${summary.files === 1 ? '' : 's'} changed ${summary.scope === 'session' ? 'since this session started' : 'and not committed'}`;
+}
+
+async function pollGitSummaries() {
+  const request = ++gitSummaryGeneration;
+  clearTimeout(gitSummaryTimer);
+  const ids = state.sessions.filter((s) => !s.pending && s.tmuxName).map((s) => s.id);
+  if (!ids.length) {
+    for (const key of Object.keys(gitSummaries)) delete gitSummaries[key];
+    for (const el of document.querySelectorAll('.session-diff[data-session-id]')) fillSessionDiff(el, el.dataset.sessionId);
+    refreshChangesCard();
+  } else if (!document.hidden) {
+    try {
+      const { summaries } = await window.hangar.getGitSummary(ids);
+      if (request !== gitSummaryGeneration) return;
+      for (const key of Object.keys(gitSummaries)) if (!summaries[key]) delete gitSummaries[key];
+      Object.assign(gitSummaries, summaries);
+      for (const el of document.querySelectorAll('.session-diff[data-session-id]')) fillSessionDiff(el, el.dataset.sessionId);
+      refreshChangesCard();
+    } catch {}
+  }
+  if (request === gitSummaryGeneration) {
+    gitSummaryTimer = setTimeout(pollGitSummaries, document.hasFocus() ? 5000 : 15000);
+  }
+}
+
+function refreshChangesCard() {
+  const section = $('#inspector-changes-section');
+  const summary = sessionDiffText(activeId);
+  section.hidden = !summary;
+  if (!summary) return;
+  $('#inspector-changes').textContent = `+${summary.added} −${summary.removed} in ${summary.files} file${summary.files === 1 ? '' : 's'} ${summary.scope === 'session' ? 'since this session started' : 'not committed'}`;
+}
+
+$('#inspector-changes').onclick = () => {
+  showChangesView(sessionDiffText(activeId)?.scope === 'session' ? 'session' : 'uncommitted');
+};
+
+function showChangesView(scope) {
+  if (portsView) {
+    portsView = false;
+    render();
+  }
+  inspectorView = 'changes';
+  setInspectorVisible(true);
+  refreshSessionInspector();
+  if (scope) gitChanges.showScope(scope);
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollGitSummaries(); });
+setTimeout(pollGitSummaries, 1500);
+
 function refreshSessionInspector() {
   const session = state.sessions.find((s) => s.id === activeId);
   const project = state.projects.find((p) => p.id === session?.projectId);
   const selectedPort = portsView && portRows.find((r) => portKey(r) === selectedPortKey);
   const showSession = !portsView && !!session;
+  const selectedProject = !session ? state.projects[0] : null;
+  const changesSession = session || null;
+  changesSessionId = changesSession?.id ?? null;
+  refreshChangesCard();
+  const changesFolder = changesSession?.worktreePath || changesSession?.launchPath || (selectedProject || project)?.path;
+  const canShowChanges = !portsView && !!changesFolder;
+  if (canShowChanges) {
+    changesLocation.textContent = changesFolder.split('/').filter(Boolean).pop() || changesFolder;
+    changesLocation.title = changesFolder;
+  }
+  const showChanges = canShowChanges && inspectorView === 'changes';
   const showFiles = showSession && inspectorView === 'files';
   const inspectorOpen = !document.body.classList.contains('inspector-hidden');
   $('#topbar-files').hidden = !showSession;
   $('#topbar-files').setAttribute('aria-pressed', String(showFiles && inspectorOpen));
-  filesResizer.hidden = !showFiles || !inspectorOpen;
-  $('#inspector-views').hidden = !showSession;
-  $('#inspector-details-view').setAttribute('aria-pressed', String(!showFiles));
+  filesResizer.hidden = !(showFiles || showChanges) || !inspectorOpen;
+  $('#inspector-views').hidden = !showSession && !canShowChanges;
+  $('#inspector-files-view').hidden = !showSession;
+  $('#inspector-changes-view').hidden = !canShowChanges;
+  $('#inspector-details-view').setAttribute('aria-pressed', String(!showFiles && !showChanges));
+  $('#inspector-changes-view').setAttribute('aria-pressed', String(showChanges));
   $('#inspector-files-view').setAttribute('aria-pressed', String(showFiles));
-  $('#session-inspector').hidden = !showSession || showFiles;
-  $('#inspector').classList.toggle('files-mode', showFiles);
+  $('#session-inspector').hidden = !showSession || showFiles || showChanges;
+  $('#inspector').classList.toggle('files-mode', showFiles || showChanges);
+  gitChanges.update(changesSession, selectedProject || project, showChanges, inspectorOpen);
   projectFiles.update(session?.id, session?.worktreePath || project?.path || session?.launchPath,
-    showFiles, inspectorOpen);
+    showFiles, inspectorOpen, session?.worktreePath || session?.launchPath || project?.path);
   $('#port-inspector').hidden = !portsView;
-  $('#inspector-empty').classList.toggle('hidden', portsView || !!session);
+  $('#inspector-empty').classList.toggle('hidden', portsView || !!session || showChanges);
   if (portsView) { renderPortInspector(selectedPort); return; }
   const status = $('#current-status');
   status.classList.toggle('hidden', !session);
@@ -2786,7 +3002,11 @@ function render() {
       const stateLabel = document.createElement('span');
       stateLabel.className = 'session-state';
       stateLabel.textContent = lifecycleLabel(s) || '';
-      el.append(agentIcon(agent), copy, stateLabel, dot, waitingLabel, closeBtn);
+      const diffLabel = document.createElement('span');
+      diffLabel.className = 'session-diff';
+      diffLabel.dataset.sessionId = s.id;
+      fillSessionDiff(diffLabel, s.id);
+      el.append(agentIcon(agent), copy, stateLabel, diffLabel, dot, waitingLabel, closeBtn);
       dot.hidden = !!s.pending;
       el.onclick = () => selectSession(s.id);
       el.onkeydown = (ke) => {
@@ -2900,16 +3120,22 @@ function render() {
     const emptyTitle = emptyEl.querySelector('.empty-title');
     const emptyDesc = emptyEl.querySelector('.empty-desc');
     const emptyBtn = emptyEl.querySelector('#empty-add-project');
-    if (state.projects.length === 0) {
+    const emptyTermBtn = emptyEl.querySelector('#empty-open-terminal');
+    if (state.projects.length === 0 && state.sessions.length === 0) {
       if (emptyTitle) emptyTitle.textContent = 'CliHanger';
       if (emptyDesc) emptyDesc.textContent = 'Run your coding agents side by side, see which one is waiting for you, and keep track of the ports your sessions use.';
       if (emptyBtn) emptyBtn.hidden = false;
-    } else {
-      if (emptyTitle) emptyTitle.textContent = state.sessions.length ? 'Open a conversation' : 'Start your first session';
-      if (emptyDesc) emptyDesc.textContent = state.sessions.length
-        ? 'Select a chat in the sidebar to continue.'
-        : 'Click + beside a project, then choose a terminal or agent CLI.';
+      if (emptyTermBtn) emptyTermBtn.hidden = false;
+    } else if (state.sessions.length === 0) {
+      if (emptyTitle) emptyTitle.textContent = 'Start your first session';
+      if (emptyDesc) emptyDesc.textContent = 'Click + beside a project, or open a plain terminal in ~.';
       if (emptyBtn) emptyBtn.hidden = true;
+      if (emptyTermBtn) emptyTermBtn.hidden = false;
+    } else {
+      if (emptyTitle) emptyTitle.textContent = 'Open a session';
+      if (emptyDesc) emptyDesc.textContent = 'Select a session in the sidebar to continue.';
+      if (emptyBtn) emptyBtn.hidden = true;
+      if (emptyTermBtn) emptyTermBtn.hidden = true;
     }
   } else {
     emptyEl.classList.toggle('hidden', !!active);
@@ -3295,10 +3521,30 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  // ⌘T — new plain terminal in home directory (~) without a project
+  if (e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey && e.key.toLowerCase() === 't') {
+    e.preventDefault();
+    createHomeTerminalSession();
+    return;
+  }
+
   // ⌘⇧N — new session in the current project with its default agent
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'n') {
     e.preventDefault();
     createNewDefaultSession();
+    return;
+  }
+
+  // ⌘⇧D — show or hide Changes in the inspector
+  if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'd') {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const open = inspectorView === 'changes' && !document.body.classList.contains('inspector-hidden')
+      && !$('#git-changes').hidden;
+    if (open) {
+      inspectorView = 'details';
+      refreshSessionInspector();
+    } else showChangesView();
     return;
   }
 
@@ -3334,23 +3580,49 @@ function jumpToNextWaitingSession() {
   showToast(`Jumped to ${sessionDisplayName(nextSession)} (waiting ${formatDuration(durSec)})`);
 }
 
+function findShellAgentId() {
+  const entry = Object.entries(state.agents || {}).find(([, agent]) => agent?.kind === 'shell');
+  return entry ? entry[0] : null;
+}
+
+async function createHomeTerminalSession() {
+  const shellAgentId = findShellAgentId();
+  if (!shellAgentId) {
+    showError('No shell terminal launcher is configured.');
+    return;
+  }
+  try {
+    state = await window.hangar.createSession(null, shellAgentId);
+    activeId = state.lastActiveSessionId;
+    portsView = false;
+    render();
+    if (activeId) showTerm(activeId);
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
 async function createNewDefaultSession() {
   const active = state.sessions.find((s) => s.id === activeId);
   const project = state.projects.find((p) => p.id === active?.projectId)
                ?? state.projects[0];
-  if (project) {
-    const defaultAgent = project.defaultAgent || Object.keys(state.agents)[0] || 'default';
-    try {
-      state = await window.hangar.createSession(project.id, defaultAgent);
-      activeId = state.lastActiveSessionId;
-      render();
-      if (activeId) showTerm(activeId);
-    } catch (err) {
-      showError(err.message);
-    }
+  if (!project) {
+    await createHomeTerminalSession();
+    return;
+  }
+  const defaultAgent = project.defaultAgent || Object.keys(state.agents)[0] || 'default';
+  try {
+    state = await window.hangar.createSession(project.id, defaultAgent);
+    activeId = state.lastActiveSessionId;
+    portsView = false;
+    render();
+    if (activeId) showTerm(activeId);
+  } catch (err) {
+    showError(err.message);
   }
 }
 
+window.addEventListener('hangar:new-terminal', () => createHomeTerminalSession());
 window.addEventListener('hangar:new-session', () => createNewDefaultSession());
 window.addEventListener('hangar:quick-switcher', () => {
   if (!$('#switcher').hidden) closeSwitcher();
@@ -4069,6 +4341,8 @@ const addProjectHandler = async () => {
 
 $('#add-project').onclick = addProjectHandler;
 $('#empty-add-project').onclick = addProjectHandler;
+$('#new-terminal').onclick = createHomeTerminalSession;
+$('#empty-open-terminal').onclick = createHomeTerminalSession;
 
 /* ---------- Global State Listeners & Boot ---------- */
 

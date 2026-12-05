@@ -94,7 +94,9 @@ async function list(root, relativePath, offset) {
     const children = await fs.readdir(target, { withFileTypes: true });
     const current = await resolveEntry(root, relativePath);
     if (!sameEntry(info, current.info)) throw new ViewError('This folder changed. Refresh Files and try again.');
-    const ordered = children.map((entry) => ({ name: entry.name, kind: kind(entry) })).sort(byName);
+    // Git's own directory is internal data, not project files.
+    const ordered = children.filter((entry) => entry.name !== '.git')
+      .map((entry) => ({ name: entry.name, kind: kind(entry) })).sort(byName);
     const entries = ordered.slice(offset, offset + PAGE_SIZE);
     const nextOffset = offset + entries.length < ordered.length ? offset + entries.length : null;
     return { entries, nextOffset };
@@ -145,6 +147,15 @@ async function preview(root, relativePath, sessionId) {
     }
   } catch (error) {
     return { text: '', error: message(error) };
+  }
+}
+
+/** Resolve a path below a root without following links; `{ error }` when it fails. */
+async function locate(root, relativePath) {
+  try {
+    return await resolveEntry(root, relativePath);
+  } catch (error) {
+    return { error: message(error) };
   }
 }
 
@@ -213,4 +224,4 @@ async function serveMedia(request, filesRoot) {
   }
 }
 
-module.exports = { list, preview, clearPreview, serveMedia, MEDIA_SCHEME };
+module.exports = { list, preview, locate, clearPreview, serveMedia, MEDIA_SCHEME };

@@ -19,6 +19,73 @@ const projectFiles = (() => {
   let selected;
   let media;
   let cancelHighlight;
+  let gitRoot;
+  let visibleNow = false;
+  let marks = new Map();
+  let markTimer;
+  let markRequest = 0;
+  let hooks = { pathMenu: () => {} };
+
+  // ── Git markers ──────────────────────────────────────────────────────────
+  // Uncommitted changes from the Changes reader, mapped onto the tree when the
+  // Files root is the same folder Changes reads. Folders show a dot when
+  // anything below them changed.
+
+  async function loadMarks() {
+    clearTimeout(markTimer);
+    const request = ++markRequest;
+    if (!visibleNow || !sessionId || !root || gitRoot !== root || document.hidden) {
+      marks = new Map();
+      applyMarks();
+      return;
+    }
+    let result;
+    try {
+      result = await window.hangar.getGitReview(sessionId, null, 'uncommitted', null);
+    } catch {
+      result = { files: [] };
+    }
+    if (request !== markRequest) return;
+    const next = new Map();
+    const prefix = result.prefix || '';
+    for (const file of result.error ? [] : result.files) {
+      if (!file.path.startsWith(prefix)) continue;
+      const relative = file.path.slice(prefix.length);
+      next.set(relative, file.conflict ? '!' : file.status || 'M');
+      const parts = relative.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        const folder = parts.slice(0, i).join('/');
+        if (!next.has(folder)) next.set(folder, 'dir');
+      }
+    }
+    marks = next;
+    applyMarks();
+    markTimer = setTimeout(loadMarks, document.hasFocus() ? 5000 : 15000);
+  }
+
+  function applyMarks() {
+    for (const entry of tree.querySelectorAll('.files-entry[data-path]')) markEntry(entry);
+  }
+
+  function markEntry(entry) {
+    const mark = marks.get(entry.dataset.path);
+    let badge = entry.querySelector('.files-git');
+    if (!mark) {
+      delete entry.dataset.git;
+      entry.removeAttribute('aria-description');
+      badge?.remove();
+      return;
+    }
+    entry.dataset.git = mark;
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'files-git';
+      badge.setAttribute('aria-hidden', 'true');
+      entry.append(badge);
+    }
+    badge.textContent = mark === 'dir' ? '•' : mark;
+    entry.setAttribute('aria-description', mark === 'dir' ? 'Contains changes' : 'Changed');
+  }
 
   function showLocation(path) {
     location.textContent = path || root?.split('/').filter(Boolean).pop() || root || 'Project files';
@@ -93,8 +160,26 @@ const projectFiles = (() => {
     const row = document.createElement('li');
     const entry = document.createElement(actionable ? 'button' : 'span');
     entry.className = 'files-entry';
+    entry.dataset.path = path;
     entry.style.setProperty('--file-indent', `${Math.min(depth, 8) * 10}px`);
     entry.title = name;
+    entry.oncontextmenu = (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = entry.getBoundingClientRect();
+      hooks.pathMenu({
+        x: event.clientX || rect.left + 24,
+        y: event.clientY || rect.bottom,
+        opener: entry,
+        sessionId,
+        projectId: null,
+        base: 'files',
+        relativePath: path,
+        absolutePath: `${root.replace(/\/$/, '')}/${path}`,
+        canOpen: kind === 'file',
+        canReveal: kind !== 'link',
+      });
+    };
     const marker = document.createElement('span');
     marker.className = 'files-marker';
     marker.setAttribute('aria-hidden', 'true');
@@ -110,6 +195,7 @@ const projectFiles = (() => {
     }
     row.append(entry);
     list.append(row);
+    markEntry(entry);
 
     if (folder) {
       const children = document.createElement('ul');
@@ -288,11 +374,20 @@ const projectFiles = (() => {
   refresh.onclick = () => {
     if (selected) loadPreview();
     else reloadTree();
+    loadMarks();
   };
 
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && visibleNow) loadMarks(); });
+  window.addEventListener('focus', () => { if (visibleNow) loadMarks(); });
+
   return {
-    update(nextSessionId, nextRoot, visible, inspectorOpen) {
+    configure(next) { hooks = { ...hooks, ...next }; },
+    update(nextSessionId, nextRoot, visible, inspectorOpen, nextGitRoot) {
       panel.hidden = !visible;
+      const wasVisible = visibleNow;
+      visibleNow = visible && inspectorOpen;
+      const rootChanged = nextSessionId !== sessionId || nextRoot !== root || nextGitRoot !== gitRoot;
+      gitRoot = nextGitRoot;
       if (nextSessionId !== sessionId || nextRoot !== root) {
         sessionId = nextSessionId;
         root = nextRoot;
@@ -303,6 +398,7 @@ const projectFiles = (() => {
       }
       if ((!visible || !inspectorOpen) && media?.tagName === 'VIDEO') media.pause();
       if (visible && inspectorOpen && !treeStarted) reloadTree();
+      if (rootChanged || wasVisible !== visibleNow) loadMarks();
     },
   };
 })();

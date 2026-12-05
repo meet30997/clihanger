@@ -47,6 +47,11 @@ contextBridge.exposeInMainWorld('hangar', {
   killSession:   (sessionId)      => invokeChecked('session:kill', { sessionId }),
   getSessionHandoff: (sessionId, lines) =>
                                      invokeChecked('session:handoff', { sessionId, lines }),
+  getGitReview: (sessionId, projectId, scope, path, { patch = false, refresh = false } = {}) =>
+                                     invokeChecked('git:review', { sessionId, projectId, scope, path, patch, refresh }),
+  getGitSummary: (sessionIds) =>     invokeChecked('git:summary', { sessionIds }),
+  openProjectPath: (sessionId, projectId, base, relativePath, action) =>
+                                     invokeChecked('files:open', { sessionId, projectId, base, relativePath, action }),
   listProjectFiles: (sessionId, relativePath, offset) =>
                                      invokeChecked('files:list', { sessionId, relativePath, offset }),
   // Media previews return an opaque, main-owned URL alongside the text field.

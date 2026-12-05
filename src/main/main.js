@@ -17,6 +17,7 @@ const { applyLaunchOptions } = require('./agent-options');
 const tmux = require('./tmux');
 const presets = require('./presets');
 const chatTitles = require('./chat-titles');
+const gitChanges = require('./git-changes');
 const projectFiles = require('./project-files');
 const {
   validateInvokeRequest,
@@ -423,6 +424,16 @@ function buildMenu() {
       label: 'File',
       submenu: [
         {
+          label: 'New Terminal',
+          accelerator: 'CmdOrCtrl+T',
+          registerAccelerator: false,
+          click: () => {
+            if (win && !win.isDestroyed()) {
+              win.webContents.executeJavaScript('window.dispatchEvent(new CustomEvent("hangar:new-terminal"))').catch(() => {});
+            }
+          },
+        },
+        {
           label: 'New Session',
           accelerator: 'CmdOrCtrl+Shift+N',
           registerAccelerator: false,
@@ -788,6 +799,8 @@ handleChecked('session:move', async (_e, { sessionId, beforeSessionId }) => {
 handleChecked('session:create', async (_e, { projectId, agentId, branch }) => {
   const { createdSessionId } = await sessions.createSession({ projectId, agentId, branch });
   status.noteFresh(createdSessionId);
+  gitChanges.markSessionStart(createdSessionId,
+    sessionGitRoot(store.load().sessions.find((row) => row.id === createdSessionId)));
   const state = getStateWithTmux();
   broadcast('state:changed', state);
   return state;
@@ -840,6 +853,70 @@ function filesRoot(sessionId) {
   return session.worktreePath || project?.path || session.launchPath;
 }
 
+function gitRoot(sessionId, projectId) {
+  const { sessions: rows, projects } = store.load();
+  if (sessionId !== null) {
+    const session = rows.find((row) => row.id === sessionId);
+    const project = projects.find((row) => row.id === session?.projectId);
+    return session?.worktreePath || session?.launchPath || project?.path;
+  }
+  return projects.find((row) => row.id === projectId)?.path;
+}
+
+function sessionGitRoot(session) {
+  if (!session || session.pending || !session.tmuxName) return null;
+  const project = store.load().projects.find((row) => row.id === session.projectId);
+  return session.worktreePath || session.launchPath || project?.path || null;
+}
+
+handleChecked('git:review', (_e, { sessionId, projectId, scope, path: file, patch, refresh }) => {
+  return gitChanges.review(gitRoot(sessionId, projectId), {
+    scope, sessionId, path: file, patch: patch === true, refresh: refresh === true,
+  });
+});
+
+handleChecked('git:summary', async (_e, { sessionIds }) => {
+  const rows = store.load().sessions;
+  const summaries = {};
+  for (const sessionId of Array.isArray(sessionIds) ? sessionIds.slice(0, 100) : []) {
+    const session = rows.find((row) => row.id === sessionId);
+    const root = sessionGitRoot(session);
+    if (!root) {
+      // A parked or closed session starts a new baseline when it runs again.
+      gitChanges.forgetSession(sessionId);
+      continue;
+    }
+    gitChanges.markSessionStart(sessionId, root);
+    summaries[sessionId] = await gitChanges.summary(root, sessionId);
+  }
+  return { summaries };
+});
+
+// Open or reveal a path below a session or project folder. `base: 'repo'`
+// paths are relative to that folder's Git top level (Changes); `base: 'files'`
+// paths are relative to the Files root.
+const LAUNCHABLE = /\.(app|command|tool|terminal|term|sh|zsh|bash|csh|pkg|mpkg|dmg|sparseimage|sparsebundle|iso|xip|mobileconfig|workflow|scpt|scptd|applescript|osa|action|jar|webloc|inetloc|fileloc|url|prefPane|kext|plugin|bundle|framework|shortcut)$/i;
+
+handleChecked('files:open', async (_e, { sessionId, projectId, base, relativePath, action }) => {
+  if (base !== 'files' && base !== 'repo') return { ok: false, error: 'Invalid base.' };
+  const folder = base === 'files' ? filesRoot(sessionId) : await gitChanges.repoTop(gitRoot(sessionId, projectId));
+  if (!folder) return { ok: false, error: 'Folder unavailable.' };
+  const located = await projectFiles.locate(folder, relativePath);
+  if (located.error) return { ok: false, error: located.error };
+  if (action === 'reveal') {
+    shell.showItemInFolder(located.target);
+    return { ok: true };
+  }
+  if (action !== 'open') return { ok: false, error: 'Unknown action.' };
+  // Opening must never run anything: refuse folders, executables, and the
+  // document types macOS launches or follows.
+  if (!located.info.isFile() || (located.info.mode & 0o111) || LAUNCHABLE.test(located.target)) {
+    return { ok: false, error: 'This file can only be revealed in Finder.' };
+  }
+  const error = await shell.openPath(located.target);
+  return error ? { ok: false, error } : { ok: true };
+});
+
 handleChecked('files:list', (_e, { sessionId, relativePath, offset }) => {
   return projectFiles.list(filesRoot(sessionId), relativePath, offset);
 });
@@ -850,6 +927,7 @@ handleChecked('files:preview', (_e, { sessionId, relativePath }) => {
 
 handleChecked('session:kill', async (_e, { sessionId }) => {
   acknowledgeNotification(sessionId);
+  gitChanges.forgetSession(sessionId);
   const state = getStateWithTmux(await sessions.killSession(sessionId));
   // Cleanup warnings belong only to this invocation's response, not state events.
   const eventState = { ...state };
@@ -876,7 +954,11 @@ handleChecked('preset:preview', async (_e, { projectId, presetName }) => {
 
 handleChecked('preset:launch', async (_e, { projectId, presetName, selectedIndices }) => {
   const result = await sessions.launchPreset({ projectId, presetName, selectedIndices });
-  for (const { sessionId } of result.successful || []) status.noteFresh(sessionId);
+  const rows = store.load().sessions;
+  for (const { sessionId } of result.successful || []) {
+    status.noteFresh(sessionId);
+    gitChanges.markSessionStart(sessionId, sessionGitRoot(rows.find((row) => row.id === sessionId)));
+  }
   result.state = getStateWithTmux(result.state);
   const state = getStateWithTmux();
   broadcast('state:changed', state);
@@ -896,6 +978,7 @@ handleChecked('term:open', async (_e, { sessionId, cols, rows, resume }) => {
     try {
       session = await sessions.startSession(sessionId, { resume: !!resume });
       status.noteFresh(sessionId);
+      gitChanges.markSessionStart(sessionId, sessionGitRoot(session));
     } catch (err) {
       console.error('Failed to start parked session:', err.message);
       return { ok: false, error: err.message };
@@ -932,15 +1015,19 @@ handleChecked('session:viewing', (_e, { sessionId }) => {
 });
 
 handleChecked('term:input', (_e, { sessionId, data, chatTitle }) => {
+  // Strip bracketed-paste payloads before checking for Return so multiline
+  // pastes (including Insert of review comments) do not look like a submitted turn.
+  const outsidePaste = data.replace(/\x1b\[200~[\s\S]*?\x1b\[201~/g, '');
+  const submitted = /[\r\n]/.test(outsidePaste);
   // Typing repaints the input line; Enter starts a turn, which is real work.
-  if (!/[\r\n]/.test(data)) status.noteUserKeys(sessionId);
+  if (!submitted) status.noteUserKeys(sessionId);
   else {
     status.noteUserTurn(sessionId);
     acknowledgeNotification(sessionId);
   }
   ptyman.write(sessionId, data);
   chatTitles.acceptInputTitle(sessionId, data, chatTitle);
-  if (/[\r\n]/.test(data)) chatTitles.schedule(sessionId);
+  if (submitted) chatTitles.schedule(sessionId);
 });
 handleChecked('term:resize', (_e, { sessionId, cols, rows }) => {
   status.noteUserActivity(sessionId);
