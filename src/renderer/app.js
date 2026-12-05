@@ -1720,9 +1720,39 @@ function fitTerm(entry) {
   try { dims = fit.proposeDimensions(); } catch { return false; }
   if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return false;
   if (dims.cols !== term.cols || dims.rows !== term.rows) {
+    const before = term.cols;
     try { fit.fit(); } catch { return false; }
+    if (term.cols < before) trimRowsToWidth(term);
   }
   return true;
+}
+
+/**
+ * xterm 6.0 cuts buffer rows down to a narrower width only on its reflow path,
+ * and reflow never runs here: scrollback is 0 and tmux draws in the alternate
+ * screen, neither of which reflows. The rows keep their old cells, and the DOM
+ * renderer paints every non-blank cell whatever the column count, so text from
+ * the wider layout shows past the right edge (HG-252, ADR-109). Trim both
+ * buffers the way the reflow path would. Uses xterm internals, so it checks
+ * each step and does nothing if a later xterm moves them.
+ */
+function trimRowsToWidth(term) {
+  const buffers = term._core?._bufferService?.buffers;
+  if (!buffers) return;
+  const cols = term.cols;
+  let trimmed = false;
+  for (const buffer of [buffers.normal, buffers.alt]) {
+    if (!buffer?.lines || typeof buffer.getNullCell !== 'function') continue;
+    const nullCell = buffer.getNullCell();
+    for (let i = 0; i < buffer.lines.length; i++) {
+      const line = buffer.lines.get(i);
+      if (line && line.length > cols && typeof line.resize === 'function') {
+        line.resize(cols, nullCell);
+        trimmed = true;
+      }
+    }
+  }
+  if (trimmed) term.refresh(0, term.rows - 1);
 }
 
 function showTerm(sessionId, resume = false) {

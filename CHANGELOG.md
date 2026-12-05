@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.2] — 2026-12-05
+
+### Fixed
+
+- **No more leftover text at the terminal's right edge.** When the terminal got narrower (opening the inspector, dragging the sidebar wider, shrinking the window), characters from the wider layout stayed visible past the last column. Rows are now cut to the new width as soon as the terminal resizes.
+
 ## [0.8.1] — 2026-12-05
 
 ### Changed
