@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.1] — 2026-12-05
+
+### Changed
+
+- **New app icon.** Three stacked terminal sessions with a prompt on the front one, in the same lavender and plum. It replaces the corner-bracket mark in the Dock, notifications, the menu bar, the welcome screen and the README.
+- The README opens with Claude Code, Codex, Antigravity and a terminal running side by side.
+
 ## [0.8.0] — 2026-12-05
 
 ### Added

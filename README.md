@@ -11,7 +11,7 @@
 
 **[Download for Apple Silicon](https://github.com/meet30997/clihanger/releases/latest)** · [Product Hunt](https://www.producthunt.com/products/clihanger) · free, open source, no account, no telemetry
 
-![Claude Code summarising its change in CliHanger while the Changes inspector shows its five changed files as syntax-coloured diffs, with a review comment ready to send to the agent.](docs/images/changes-review.png)
+![CliHanger running Claude Code, Codex, Antigravity and a dev-server terminal across three projects. Antigravity waits for approval, and the Changes inspector shows Claude Code's five changed files with a review comment ready to send.](docs/images/changes-review.png)
 
 ---
 
