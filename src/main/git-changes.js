@@ -301,7 +301,7 @@ function markSessionStart(sessionId, cwd) {
 }
 
 function markTurn(sessionId, cwd) {
-  takeBaseline(sessionId, cwd, 'turn');
+  return takeBaseline(sessionId, cwd, 'turn');
 }
 
 function forgetSession(sessionId) {
@@ -364,7 +364,7 @@ async function compare(cwd, record, base) {
   });
 }
 
-async function review(cwd, { scope, sessionId, path: file, patch: wantPatch, refresh }) {
+async function review(cwd, { scope, sessionId, path: file, patch: wantPatch, refresh, patchLimit = PATCH_LIMIT, counts = false }) {
   const empty = { files: [], total: 0, patch: '', truncated: false, top: null, prefix: '', scopes: {}, skipped: [] };
   if (!cwd) return { ...empty, error: 'Folder unavailable.' };
   if (!SCOPES.has(scope) || (file !== null && !validFile(file))) return { ...empty, error: 'Invalid request.' };
@@ -397,8 +397,8 @@ async function review(cwd, { scope, sessionId, path: file, patch: wantPatch, ref
         const args = ['diff', ...patchOptions, '-M', base.tree, now.tree];
         // Name every path only when the list was cut or one file was asked for.
         if (file !== null || all.length > files.length) args.push('--', ...paths);
-        patch = (await cached(record, `patch:${base.tree}:${now.tree}:${file ?? 'all'}`,
-          () => git(cwd, args, { maxBuffer: PATCH_LIMIT }))).stdout;
+        patch = (await cached(record, `patch:${base.tree}:${now.tree}:${file ?? 'all'}:${patchLimit}`,
+          () => git(cwd, args, { maxBuffer: patchLimit }))).stdout;
         // `git diff` always emits chunks in sorted path order, while `files`
         // lists conflicts first. Reorder chunks to match `files` when needed.
         if (patch && files.some((row) => row.conflict)) {
@@ -414,26 +414,33 @@ async function review(cwd, { scope, sessionId, path: file, patch: wantPatch, ref
         truncated = true;
       }
     }
-    return { files, total: all.length, patch, truncated, top, prefix, scopes, skipped: now.skipped };
+    return { files, total: all.length, patch, truncated, top, prefix, scopes, skipped: now.skipped,
+      ...(counts ? { counts: lineCounts(all) } : {}) };
   } catch (err) {
     return { ...empty, error: errorText(err, 'Git changes unavailable.') };
   }
 }
 
+function lineCounts(files) {
+  return {
+    files: files.length,
+    added: files.reduce((sum, row) => sum + (row.added || 0), 0),
+    removed: files.reduce((sum, row) => sum + (row.removed || 0), 0),
+  };
+}
+
 /** Line totals for a session: since it started when known, else uncommitted. */
-async function summary(cwd, sessionId) {
+async function summary(cwd, sessionId, { scope, branch = false, refresh = false } = {}) {
   if (!cwd) return { error: 'Folder unavailable.' };
   const record = folderRecord(cwd);
   try {
-    const scope = baselines.get(sessionId)?.root === cwd && baselines.get(sessionId).start ? 'session' : 'uncommitted';
+    if (refresh) record.cache.clear();
+    scope ??= baselines.get(sessionId)?.root === cwd && baselines.get(sessionId).start ? 'session' : 'uncommitted';
     const base = await scopeBase(cwd, record, scope, sessionId);
+    if (!base) return { error: 'This comparison is not available yet.' };
     const { files } = await compare(cwd, record, base);
-    return {
-      scope,
-      files: files.length,
-      added: files.reduce((sum, row) => sum + (row.added || 0), 0),
-      removed: files.reduce((sum, row) => sum + (row.removed || 0), 0),
-    };
+    const ref = branch ? await git(cwd, ['branch', '--show-current']) : null;
+    return { scope, ...lineCounts(files), ...(branch ? { branch: ref.stdout.trim() || null } : {}) };
   } catch (err) {
     return { error: errorText(err, 'Git changes unavailable.') };
   }

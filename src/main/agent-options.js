@@ -111,4 +111,12 @@ function validateOptionsPlaceholder(template) {
   if (quote || escaped) throw new Error('Unbalanced quoting in resume template');
 }
 
-module.exports = { validateOptions, applyLaunchOptions, optionArgs, validateOptionsPlaceholder, migrateBakedOptions };
+function roomLaunchCommand(agent, command) {
+  if (!agent.roomMcp?.enabled || !command || (command !== agent.command && !command.startsWith(agent.command + ' '))) {
+    return null;
+  }
+  const args = (agent.roomMcp.args || []).map(quoteArg).join(' ');
+  return args ? `${command} ${args}` : command;
+}
+
+module.exports = { roomLaunchCommand, validateOptions, applyLaunchOptions, optionArgs, validateOptionsPlaceholder, migrateBakedOptions };

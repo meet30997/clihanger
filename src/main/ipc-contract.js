@@ -28,13 +28,26 @@ const invokes = {
   'project:add':           { request: nothing(), response: state() },
   'project:remove':        { request: object(['projectId']), response: state() },
   'project:move':          { request: object(['projectId', 'beforeProjectId']), response: state() },
+  'room:get':              { request: object(['projectId'], ['limit']), response: object(
+    ['projectId', 'routingMode', 'autoHopCount', 'maxAutoHops', 'participants', 'messages', 'unreadCount']
+  ) },
+  'room:send':             { request: object(['projectId', 'body'], [
+    'targetSessionIds', 'contextSessionIds', 'contextScope', 'collisionPolicy', 'preview', 'acceptUnresolved',
+  ]), response: object(['ok'], ['message', 'ambiguity', 'collision', 'error', 'preview', 'unresolved']) },
+  'room:delivery-action':  { request: object(['projectId', 'action'], ['messageId', 'sessionId']),
+    response: object(['ok'], ['message', 'error']) },
+  'room:set-mode':         { request: object(['projectId'], ['routingMode', 'markReadSeq']),
+    response: object(['ok', 'routingMode', 'unreadCount']) },
+  'room:set-member':       { request: object(['projectId', 'sessionId', 'member']), response: state() },
+  'room:clear':            { request: object(['projectId']), response: object(['ok']) },
+  'room:mcp-snippet':      { request: nothing(), response: object(['scriptPath', 'port', 'command', 'args', 'jsonExample']) },
   'git:review':            { request: object(['sessionId', 'projectId', 'scope', 'path'], ['patch', 'refresh']), response: object(['files', 'total', 'patch', 'truncated', 'top', 'prefix', 'scopes', 'skipped'], ['error']) },
   'git:summary':           { request: object(['sessionIds']), response: object(['summaries']) },
   'files:open':            { request: object(['sessionId', 'projectId', 'base', 'relativePath', 'action']), response: object(['ok'], ['error']) },
   'files:list':            { request: object(['sessionId', 'relativePath', 'offset']), response: object(['entries', 'nextOffset'], ['error']) },
   'files:preview':         { request: object(['sessionId', 'relativePath']), response: object(['text'], ['media', 'error']) },
   'session:move':          { request: object(['sessionId', 'beforeSessionId']), response: state() },
-  'session:create':        { request: object(['projectId', 'agentId'], ['branch']), response: state() },
+  'session:create':        { request: object(['projectId', 'agentId'], ['branch', 'inRoom']), response: state() },
   'session:rename':        { request: object(['sessionId', 'title']), response: state() },
   'session:history':       { request: object(['sessionId']), response: array(['conversationId', 'title', 'createdAt', 'updatedAt']) },
   'session:link-history':  { request: object(['sessionId', 'conversationId']), response: state() },
@@ -71,7 +84,7 @@ const invokes = {
   'preset:preview':        { request: object(['projectId', 'presetName']), response: object(
     ['presetName', 'valid', 'errors', 'entries', 'source']
   ) },
-  'preset:launch':         { request: object(['projectId', 'presetName'], ['selectedIndices']), response: object(
+  'preset:launch':         { request: object(['projectId', 'presetName'], ['selectedIndices', 'inRoom']), response: object(
     ['successful', 'failed', 'state']
   ) },
   'session:handoff':       { request: object(['sessionId'], ['lines']), response: object([
@@ -85,6 +98,7 @@ const events = {
   'term:data':      object(['sessionId', 'data']),
   'state:changed':  state(['focusSession']),
   'status:changed': object(['sessionId', 'status'], ['waitingSince', 'snoozed', 'promptKind', 'seen', 'stale', 'reason', 'tailExcerpt']),
+  'room:updated':   object(['projectId', 'reason', 'unreadCount'], ['message', 'participants']),
   'term:context-action': object(['sessionId', 'action'], ['linkUrl']),
 };
 

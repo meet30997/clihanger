@@ -25,10 +25,18 @@ contextBridge.exposeInMainWorld('hangar', {
   removeProject: (projectId)      => invokeChecked('project:remove', { projectId }),
   moveProject:   (projectId, beforeProjectId) =>
                                      invokeChecked('project:move', { projectId, beforeProjectId }),
+  getRoom: (projectId, limit) => invokeChecked('room:get', { projectId, limit }),
+  sendRoomMessage: (request) => invokeChecked('room:send', request),
+  actOnRoomDelivery: (request) => invokeChecked('room:delivery-action', request),
+  setRoomMode: (request) => invokeChecked('room:set-mode', request),
+  setRoomMember: (projectId, sessionId, member) =>
+                                     invokeChecked('room:set-member', { projectId, sessionId, member }),
+  clearRoom: (projectId) => invokeChecked('room:clear', { projectId }),
+  getRoomMcpSnippet: () => invokeChecked('room:mcp-snippet'),
   moveSession:   (sessionId, beforeSessionId) =>
                                      invokeChecked('session:move', { sessionId, beforeSessionId }),
-  createSession: (projectId, agentId, branch) =>
-                                     invokeChecked('session:create', { projectId, agentId, branch }),
+  createSession: (projectId, agentId, branch, inRoom) =>
+                                     invokeChecked('session:create', { projectId, agentId, branch, ...(inRoom && { inRoom }) }),
   renameSession: (sessionId, title) =>
                                      invokeChecked('session:rename', { sessionId, title }),
   listSessionHistory: (sessionId) => invokeChecked('session:history', { sessionId }),
@@ -62,8 +70,8 @@ contextBridge.exposeInMainWorld('hangar', {
   listPresets:   (projectId)      => invokeChecked('preset:list', { projectId }),
   previewPreset: (projectId, presetName) =>
                                      invokeChecked('preset:preview', { projectId, presetName }),
-  launchPreset:  (projectId, presetName, selectedIndices) =>
-                                     invokeChecked('preset:launch', { projectId, presetName, selectedIndices }),
+  launchPreset:  (projectId, presetName, selectedIndices, inRoom) =>
+                                     invokeChecked('preset:launch', { projectId, presetName, selectedIndices, ...(inRoom && { inRoom }) }),
 
   // terminal — wired up in Phase 3
   termOpen:   (sessionId, cols, rows, resume) =>
@@ -99,5 +107,10 @@ contextBridge.exposeInMainWorld('hangar', {
   onStateChanged:  (cb) => ipcRenderer.on('state:changed',  (_e, s) => cb(validateEvent('state:changed', s))),
   onTermData:      (cb) => ipcRenderer.on('term:data',      (_e, p) => cb(validateEvent('term:data', p))),
   onStatusChanged: (cb) => ipcRenderer.on('status:changed', (_e, p) => cb(validateEvent('status:changed', p))),
+  onRoomUpdated: (cb) => {
+    const listener = (_e, payload) => cb(validateEvent('room:updated', payload));
+    ipcRenderer.on('room:updated', listener);
+    return () => ipcRenderer.removeListener('room:updated', listener);
+  },
   onTermContextAction: (cb) => ipcRenderer.on('term:context-action', (_e, p) => cb(validateEvent('term:context-action', p))),
 });

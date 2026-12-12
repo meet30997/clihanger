@@ -30,6 +30,7 @@ const gitChanges = (() => {
   const FILE_LINE_LIMIT = 3000;
   const TOTAL_LINE_LIMIT = 20000;
   const HIGHLIGHT_LINE_LIMIT = 3000;
+  let requestedFile = null;
   const statusLabels = { M: 'Modified', A: 'Added', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Type changed' };
   const emptyText = {
     uncommitted: 'No uncommitted changes.',
@@ -323,6 +324,7 @@ const gitChanges = (() => {
     const chevron = element('span', 'git-file-chevron', isCollapsed ? '▸' : '▾');
     chevron.setAttribute('aria-hidden', 'true');
     const badge = element('span', `git-change-code${file.conflict ? ' conflict' : ''}`, file.conflict ? '!' : file.status || '?');
+    if (!file.conflict && file.status) badge.dataset.git = file.status;
     badge.setAttribute('role', 'img');
     badge.setAttribute('aria-label', describe(file));
     const name = element('span', 'git-change-path', file.originalPath ? `${file.originalPath} → ${file.path}` : file.path);
@@ -432,6 +434,7 @@ const gitChanges = (() => {
       const item = element('li');
       const jump = element('button');
       const badge = element('span', `git-change-code${file.conflict ? ' conflict' : ''}`, file.conflict ? '!' : file.status || '?');
+      if (!file.conflict && file.status) badge.dataset.git = file.status;
       badge.setAttribute('role', 'img');
       badge.setAttribute('aria-label', describe(file));
       jump.append(badge, element('span', 'git-change-path', file.path), element('span', 'git-change-stats', stats(file)));
@@ -501,6 +504,22 @@ const gitChanges = (() => {
 
   // ── Loading ──────────────────────────────────────────────────────────────
 
+  function revealRequestedFile() {
+    if (!requestedFile || !latest || !visible) return;
+    const path = requestedFile;
+    requestedFile = null;
+    const file = latest.files.find((row) => row.path === path || row.originalPath === path);
+    if (!file) {
+      status.textContent = `${path} is no longer listed in this comparison.`;
+      status.hidden = false;
+      return;
+    }
+    if (collapsed.delete(file.path)) render();
+    const section = diff.querySelector(`.git-file[data-path="${CSS.escape(file.path)}"]`);
+    section?.scrollIntoView({ block: 'start' });
+    section?.querySelector('.git-file-toggle')?.focus({ preventScroll: true });
+  }
+
   async function refresh(request, force = false) {
     let result;
     try {
@@ -521,6 +540,7 @@ const gitChanges = (() => {
       filePatches.clear();
       render();
     }
+    revealRequestedFile();
     if (request === generation) {
       timer = setTimeout(() => refresh(request), document.hasFocus() ? refreshMs : backgroundRefreshMs);
     }
@@ -580,6 +600,7 @@ const gitChanges = (() => {
       return;
     }
     visible = nextVisible;
+    if (!visible || changed) requestedFile = null;
     if (changed) {
       target = nextTarget;
       composer?.remove();
@@ -616,5 +637,9 @@ const gitChanges = (() => {
     refreshControls,
     /** Show a given comparison, e.g. from the Details card. */
     showScope(next) { setScope(next); },
+    showFile(path) {
+      requestedFile = path;
+      revealRequestedFile();
+    },
   };
 })();

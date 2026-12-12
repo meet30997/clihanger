@@ -343,10 +343,10 @@ function tmuxEnv(extra = {}) {
  * Run a tmux command on our private socket.
  * Every tmux call in the entire app goes through here.
  */
-function tmux(args) {
+function tmux(args, { input } = {}) {
   ensureTmuxConf();
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       tmuxBin(),
       ['-L', SOCKET, '-f', CONF, ...args],
       { env: tmuxEnv(), maxBuffer: 10 * 1024 * 1024 },
@@ -362,6 +362,10 @@ function tmux(args) {
         resolve(stdout);
       }
     );
+    if (input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {}); // execFile reports the tmux command failure.
+      child.stdin.end(input);
+    }
   });
 }
 
@@ -702,6 +706,116 @@ async function sendKeys(name, text, enter = true) {
   await tmux(args);
 }
 
+const PROMPT_SETTLE_MS = 150;
+const PROMPT_PANE_FIELDS = [
+  'pane_id', 'pane_pid', 'pane_current_command', 'pane_dead', 'pane_in_mode',
+  'bracket_paste_flag', 'cursor_x', 'cursor_y', 'pane_width', 'pane_height',
+];
+const PROMPT_PANE_FORMAT = PROMPT_PANE_FIELDS.map((field) => `#{${field}}`).join('|');
+
+async function capturePromptPane(target) {
+  const [before, ...lines] = (await tmux([
+    'display-message', '-p', '-t', target, PROMPT_PANE_FORMAT,
+    ';', 'capture-pane', '-p', '-e', '-t', target,
+    ';', 'display-message', '-p', '-t', target, PROMPT_PANE_FORMAT,
+  ])).trimEnd().split('\n');
+  const after = lines.pop();
+  if (!before || before !== after) return null;
+  const fields = before.split('|');
+  const [id, pid, command, dead, mode, bracket, col, row, width, height] = fields;
+  if (fields.length !== PROMPT_PANE_FIELDS.length || !/^%\d+$/.test(id) || dead !== '0'
+      || !/^[\w.+/-]+$/.test(command) || ![pid, mode, bracket, col, row, width, height].every((n) => /^\d+$/.test(n))) {
+    return null;
+  }
+  return { id, pid, command, mode, bracket, col: Number(col), row: Number(row),
+    width: Number(width), height: Number(height), lines, fields };
+}
+
+/** Capture the active application screen and its cursor, without exiting copy mode. */
+async function inspectPrompt(name, inspect) {
+  const pane = await capturePromptPane(`=${name}:`);
+  if (!pane) return { state: 'unknown' };
+  if (pane.mode === '1') return { state: 'copy_mode' };
+  if (pane.mode !== '0') return { state: 'unknown' };
+  const result = inspect(pane);
+  return result.state === 'ready' && pane.bracket !== '1' ? { state: 'unknown' } : result;
+}
+
+// Test the same foreground pane and tty flags in tmux's command queue, immediately
+// before issuing input. The capture and this guard also check the exact session name.
+async function withPromptPane(target, pane, args) {
+  const signature = PROMPT_PANE_FIELDS.reduce((rest, field, index) =>
+    `#{&&:${rest},#{==:#{${field}},${pane.fields[index]}}}`, '1');
+  const result = await tmux(['if-shell', '-F', '-t', target, signature,
+    args, 'display-message -p room-pane-changed']);
+  return result.trim() !== 'room-pane-changed';
+}
+
+/** Paste to an inspected composer and submit only if the full draft is still there. */
+async function pastePrompt(name, text, { submit = true, inspect, isEligible } = {}) {
+  const clean = String(text ?? '').replace(/\r\n/g, '\n');
+  if (!clean.trim() || /[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(clean)) {
+    return { state: 'failed', reason: 'invalid_prompt' };
+  }
+  const target = `=${name}:`;
+  const buffer = `hangar_room_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  let loaded = false;
+  let stage = 'before_paste';
+  try {
+    await tmux(['load-buffer', '-b', buffer, '-'], { input: clean });
+    loaded = true;
+    let before = await capturePromptPane(target);
+    if (before?.mode === '1' && isEligible()) {
+      // -X is a tmux copy-mode command and sends nothing to the application.
+      await tmux(['send-keys', '-X', '-t', target, 'cancel']);
+      before = await capturePromptPane(target);
+    }
+    if (!before || before.mode !== '0' || !isEligible()) return { state: 'held', reason: 'composer_unverified' };
+    const verdict = inspect(before);
+    if (verdict.state !== 'ready' || before.bracket !== '1') {
+      return { state: 'held', reason: verdict.state === 'approval' ? 'approval' : 'composer_unverified' };
+    }
+    stage = 'pasting';
+    if (!await withPromptPane(target, before, `paste-buffer -p -d -b ${buffer} -t ${before.id}`)) {
+      return { state: 'held', reason: 'composer_unverified' };
+    }
+    loaded = false;
+    if (!submit) return { state: 'pasted' };
+    await new Promise((resolve) => setTimeout(resolve, PROMPT_SETTLE_MS));
+    const after = await capturePromptPane(target);
+    const review = (cause, footers) => ({ state: 'failed', reason: 'draft_review', review: { cause, ...(footers && { footers }) } });
+    if (!after) return review('unreadable');
+    if (after.id !== before.id || after.pid !== before.pid || after.command !== before.command) return review('process_changed');
+    if (after.mode !== '0') return review('copy_mode');
+    if (after.bracket !== '1') return review('paste_mode_off');
+    if (!isEligible(true)) return review('ineligible');
+    const draft = inspect(after, { text: clean, before, composer: verdict });
+    if (draft.state !== 'draft') return review(draft.cause || draft.state, draft.footers);
+    stage = 'submitting';
+    if (!await withPromptPane(target, after, `send-keys -t ${after.id} Enter`)) {
+      return review('changed_before_enter');
+    }
+    return { state: 'submitted' };
+  } catch (err) {
+    if (stage === 'submitting') return { state: 'failed', reason: 'delivery_outcome_unknown' };
+    if (stage === 'pasting') return { state: 'failed', reason: 'draft_review', review: { cause: 'tmux_error' } };
+    if (err.noServer || /can't find (?:session|pane)/i.test(err.message)) {
+      return { state: 'failed', reason: 'target_gone' };
+    }
+    return { state: 'held', reason: 'composer_unverified' };
+  } finally {
+    if (loaded) await tmux(['delete-buffer', '-b', buffer]).catch(() => {});
+  }
+}
+
+// What the window's terminal sends by itself: mouse and focus reports, and
+// replies to an application's queries. None of it is typing (ADR-123).
+const TERMINAL_REPORTS = /^(?:\x1b\[<[\d;]+[Mm]|\x1b\[M[\s\S]{3}|\x1b\[[IO]|\x1b\[[?>=]?[\d;]*(?:c|n|R|\$y)|\x1b\[\?[\d;]*u|\x1b\]\d[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\)+$/;
+
+function isTerminalReport(data) {
+  return TERMINAL_REPORTS.test(data);
+}
+
 /** Order returning to the prompt with the attached client's actual keystrokes. */
 function attachInput(data) {
   const isReport = data.startsWith('\x1b[<') || data.startsWith('\x1b[M')
@@ -726,8 +840,8 @@ function attachArgs(name) {
 module.exports = {
   SOCKET, PREFIX, HANGAR_DIR, CONF,
   tmux, tmuxBin, tmuxEnv, slugify, createSession, listSessions, listPanes,
-  hasSession, killSession, killServer, capturePane, captureFullScrollback, sendKeys, attachArgs, attachInput,
-  stopPaneCapture, paneCurrentCommand, captureChatOutput,
+  hasSession, killSession, killServer, capturePane, captureFullScrollback, sendKeys, attachArgs, attachInput, isTerminalReport,
+  stopPaneCapture, paneCurrentCommand, captureChatOutput, pastePrompt, inspectPrompt,
   hasPaneSelection, copyPaneSelection, clearPane, paneScrollState, scrollPaneToBottom, searchPane, moveCursorInLine, logicalLineSpan,
   ensureTmuxConf, configureSelectionStyle, applySelectionStyle,
 };

@@ -76,6 +76,10 @@ function mergeDefaults(configured, defaults = getDefaultAgents()) {
       if (migrated) Object.assign(configured[id], { command: def.command, launchOptions: migrated });
     }
     if (configured[id] && configured[id].command === def.command) {
+      if (def.roomMcp) {
+        const roomMcp = configured[id].roomMcp ?? def.roomMcp;
+        configured[id].roomMcp = { ...roomMcp, args: def.roomMcp.args ?? roomMcp.args };
+      }
       for (const field of ['icon', 'chatPromptPattern', 'chatTitlePattern', 'conversationHistory', 'launchOptions']) {
         if (configured[id][field] === undefined && def[field]) configured[id][field] = def[field];
       }
@@ -139,6 +143,13 @@ function parseConfiguration(json) {
         || (history.format === 'sqlite' && typeof history.query !== 'string')) {
         throw new Error(`${id}: conversationHistory requires a supported format, path and (for sqlite) query`);
       }
+    }
+    const mcp = agent.roomMcp;
+    if (mcp !== undefined && (agent.kind === 'shell' || !agent.command.trim() || !mcp
+      || typeof mcp !== 'object' || Array.isArray(mcp) || typeof mcp.enabled !== 'boolean'
+      || (mcp.args !== undefined && (!Array.isArray(mcp.args) || mcp.args.length > 32
+        || mcp.args.some((arg) => typeof arg !== 'string' || !arg || arg.length > 4096 || /[\x00-\x1f\x7f]/.test(arg)))))) {
+      throw new Error(`${id}: roomMcp requires an enabled boolean and optional per-session launch arguments`);
     }
     validateOptions(agent, id);
   }

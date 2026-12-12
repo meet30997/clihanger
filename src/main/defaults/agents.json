@@ -8,6 +8,7 @@
   "claude": {
     "label": "Claude Code",
     "command": "claude",
+    "roomMcp": { "enabled": true },
     "color": "#d97757",
     "resumePickerCommand": "{command} --resume",
     "resumeCommand": "{command} --resume {conversationId}",
@@ -79,6 +80,7 @@
   "codex": {
     "label": "Codex CLI",
     "command": "codex",
+    "roomMcp": { "enabled": false, "args": ["--no-daemon"] },
     "color": "#10a37f",
     "resumePickerCommand": "{command} resume",
     "resumeCommand": "{command} resume {conversationId}",
@@ -158,6 +160,7 @@
   "agy": {
     "label": "Antigravity",
     "command": "agy",
+    "roomMcp": { "enabled": true },
     "color": "#4285f4",
     "resumePickerCommand": "{command} --continue",
     "resumeCommand": "{command} --conversation {conversationId}",

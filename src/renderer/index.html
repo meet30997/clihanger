@@ -49,6 +49,7 @@
       <div id="topbar">
         <button id="sidebar-collapse" class="icon-button" title="Hide sidebar (⌘B)" aria-label="Hide sidebar"></button>
         <button id="sidebar-expand" class="icon-button" title="Show sidebar (⌘B)" aria-label="Show sidebar"><span class="icon-slot" aria-hidden="true"></span><span id="sidebar-expand-count" aria-hidden="true" hidden></span></button>
+        <button id="topbar-room" class="room-button" type="button" title="Close this terminal view and return to the Team Room" hidden>‹ Team Room</button>
         <div id="topbar-left">
           <div id="session-context">
             <div id="session-title-row">
@@ -138,6 +139,7 @@
         <div id="ports-body" role="list" aria-label="Listening processes"></div>
         <footer id="ports-footer"></footer>
       </section>
+      <section id="project-room" aria-label="Project Team Room" hidden></section>
       <div id="files-resizer" role="separator" tabindex="0" aria-label="Inspector width" aria-orientation="vertical"
         aria-controls="inspector" aria-valuemin="25" aria-valuemax="75" aria-valuenow="50" hidden></div>
       <aside id="inspector" aria-label="Inspector">
@@ -145,7 +147,9 @@
           <button id="inspector-details-view" aria-pressed="true" aria-controls="session-inspector">Details</button>
           <button id="inspector-files-view" aria-pressed="false" aria-controls="project-files">Files</button>
           <button id="inspector-changes-view" aria-pressed="false" aria-controls="git-changes">Changes</button>
+          <button id="inspector-room-view" aria-pressed="false" aria-controls="inspector-room">Room</button>
         </div>
+        <section id="inspector-room" aria-label="Team Room inspector" hidden></section>
         <section id="git-changes" aria-label="Git changes" hidden>
           <div class="files-toolbar">
             <span id="git-changes-location"></span>
@@ -226,6 +230,70 @@
       </div>
     </main>
   </div>
+
+  <template id="room-template">
+    <div class="room-content">
+      <header class="room-header">
+        <h2 class="room-title"></h2>
+        <div class="room-tools">
+          <button class="room-button room-attention" type="button" hidden></button>
+          <select class="room-mode" aria-label="Handoff routing">
+            <option value="human">Human-gated</option>
+            <option value="auto">Auto-handoff</option>
+          </select>
+          <button class="room-button room-add" type="button" aria-haspopup="menu"
+            aria-controls="room-add-menu" aria-expanded="false">Add agent…</button>
+          <button class="room-button room-mcp" type="button">MCP setup</button>
+          <button class="room-button room-clear" type="button">Clear Room</button>
+        </div>
+        <div id="room-add-menu" class="room-suggestions" role="menu" aria-label="Add agent" hidden></div>
+      </header>
+      <div class="room-participants" aria-label="Room participants"></div>
+      <div class="room-routing" hidden></div>
+      <div class="room-stale" role="status" hidden></div>
+      <div class="room-filters" role="search" aria-label="Filter the Room" hidden>
+        <input class="room-search" type="search" aria-label="Search messages" placeholder="Search messages…">
+        <select class="room-filter" aria-label="Show messages for"></select>
+        <span class="room-filter-count room-muted" role="status"></span>
+      </div>
+      <div class="room-stream" tabindex="0" aria-label="Room transcript">
+        <div class="room-empty" hidden></div>
+        <div class="room-log" role="log" aria-label="Room messages" aria-live="polite" aria-relevant="additions"></div>
+        <p class="room-no-match room-muted" hidden>No messages match. <button class="room-button room-filter-clear" type="button">Show All Messages</button></p>
+      </div>
+      <div class="room-composer">
+        <div class="room-chips"></div>
+        <div class="room-prompts" hidden></div>
+        <div class="room-action-notice" role="status" hidden></div>
+        <div class="room-choices" hidden></div>
+        <div class="room-composer-tools">
+          <button class="room-button room-target-picker" type="button" aria-haspopup="menu"
+            aria-controls="room-participant-picker" aria-expanded="false">Add recipient…</button>
+          <button class="room-button room-diff-picker" type="button" aria-haspopup="menu"
+            aria-controls="room-participant-picker" aria-expanded="false">Attach diff…</button>
+          <div id="room-participant-picker" class="room-suggestions" role="menu" hidden></div>
+        </div>
+        <div class="room-editor">
+          <div id="room-suggestions" class="room-suggestions" role="listbox" aria-label="Mention a participant" hidden></div>
+          <textarea id="room-message" rows="2" maxlength="8000" aria-label="Message the Room"
+            aria-describedby="room-editor-help" aria-controls="room-suggestions" aria-autocomplete="list"
+            placeholder="Message the Room…"></textarea>
+          <button class="room-send btn-primary" type="button">Send</button>
+        </div>
+        <p id="room-editor-help">Enter to send · Shift+Enter for a new line</p>
+      </div>
+    </div>
+  </template>
+  <dialog id="room-mcp-dialog" aria-labelledby="room-mcp-title">
+    <h2 id="room-mcp-title">Team Room MCP setup</h2>
+    <p>Register this STDIO server in your agent’s MCP configuration, then enable Room MCP for that agent in CliHanger’s agent configuration and start a new session.</p>
+    <pre id="room-mcp-snippet" tabindex="0"></pre>
+    <div class="room-tools">
+      <button id="room-mcp-copy" class="btn-primary" type="button">Copy setup</button>
+      <form method="dialog"><button class="btn-secondary">Done</button></form>
+    </div>
+    <p id="room-mcp-feedback" role="status"></p>
+  </dialog>
 
   <dialog id="settings-dialog" aria-labelledby="settings-title" aria-describedby="settings-description">
     <header class="help-header">
@@ -312,6 +380,7 @@
             <div><dt>Jump to session in sidebar order</dt><dd><kbd>⌘1–9</kbd></dd></div>
             <div><dt>Next waiting session</dt><dd><kbd>⇧⌘J</kbd></dd></div>
             <div><dt>Show or hide Changes</dt><dd><kbd>⇧⌘D</kbd></dd></div>
+            <div><dt>Open Team Room</dt><dd><kbd>⇧⌘R</kbd></dd></div>
             <div><dt>Show or hide sidebar</dt><dd><kbd>⌘B</kbd></dd></div>
             <div><dt>Open agent settings</dt><dd><kbd>⌘,</kbd></dd></div>
             <div><dt>Save changes in Settings</dt><dd><kbd>⌘S</kbd></dd></div>
@@ -425,6 +494,7 @@
     <div class="ctx-item" role="menuitem" tabindex="-1" id="ctx-snooze">Snooze Attention</div>
     <div class="ctx-item" role="menuitem" tabindex="-1" id="ctx-handoff">Copy Handoff…</div>
     <div class="ctx-item" role="menuitem" tabindex="-1" id="ctx-rename">Rename Session</div>
+    <div class="ctx-item" role="menuitem" tabindex="-1" id="ctx-room">Add to Team Room</div>
     <div class="ctx-item" role="menuitem" tabindex="-1" id="ctx-kill">Close Session</div>
   </div>
 
@@ -468,6 +538,7 @@
   <script src="../../node_modules/@xterm/addon-unicode-graphemes/lib/addon-unicode-graphemes.js"></script>
   <script src="project-files.js"></script>
   <script src="git-changes.js"></script>
+  <script src="room.js"></script>
   <script src="app.js"></script>
   <script src="settings.js"></script>
 </body>

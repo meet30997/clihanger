@@ -209,19 +209,21 @@ const projectFiles = (() => {
         if (!children.hidden && !children.children.length) loadFolder(children, path, depth + 1);
       };
     } else if (kind === 'file') {
-      entry.onclick = () => {
-        selected = { path, entry, scrollTop: treeScroll.scrollTop };
-        showLocation(path);
-        preview.setAttribute('aria-label', `Preview of ${path}`);
-        preview.hidden = false;
-        back.hidden = false;
-        treeScroll.hidden = true;
-        preview.scrollTo(0, 0);
-        loadPreview();
-        preview.focus({ preventScroll: true });
-      };
+      entry.onclick = () => showFile(path, entry);
     }
     return row;
+  }
+
+  function showFile(path, entry) {
+    selected = { path, entry, scrollTop: treeScroll.scrollTop };
+    showLocation(path);
+    preview.setAttribute('aria-label', `Preview of ${path}`);
+    preview.hidden = false;
+    back.hidden = false;
+    treeScroll.hidden = true;
+    preview.scrollTo(0, 0);
+    loadPreview();
+    preview.focus({ preventScroll: true });
   }
 
   async function loadPreview() {
@@ -240,8 +242,9 @@ const projectFiles = (() => {
       result = { error: 'Could not open this file.' };
     }
     if (request !== previewRequest) return;
+    const name = entry?.title || path.split('/').at(-1);
     if (result.media) {
-      showMedia(result.media, entry.title);
+      showMedia(result.media, name);
       return;
     }
     previewStatus.textContent = result.error || (result.text ? '' : 'This file is empty.');
@@ -249,7 +252,7 @@ const projectFiles = (() => {
     if (!result.error && result.text) {
       source.textContent = result.text;
       source.hidden = false;
-      cancelHighlight = highlightSource(entry.title, result.text);
+      cancelHighlight = highlightSource(name, result.text);
     }
   }
 
@@ -369,7 +372,7 @@ const projectFiles = (() => {
     const { entry, scrollTop } = selected;
     showTree();
     treeScroll.scrollTop = scrollTop;
-    entry.focus({ preventScroll: true });
+    (entry || refresh).focus({ preventScroll: true });
   };
   refresh.onclick = () => {
     if (selected) loadPreview();
@@ -382,6 +385,7 @@ const projectFiles = (() => {
 
   return {
     configure(next) { hooks = { ...hooks, ...next }; },
+    showFile,
     update(nextSessionId, nextRoot, visible, inspectorOpen, nextGitRoot) {
       panel.hidden = !visible;
       const wasVisible = visibleNow;

@@ -73,16 +73,53 @@ async function parentMap() {
   return map;
 }
 
-/** Walk up from pid until we hit a known pane pid, or give up. */
-function findOwner(pid, parents, paneByPid) {
+/** Walk up from pid until we hit the bound or lose the chain. */
+function* ancestors(pid, parents) {
   let cur = pid;
   for (let depth = 0; depth < 40; depth++) {
-    if (paneByPid.has(cur)) return paneByPid.get(cur);
+    yield cur;
     const parent = parents.get(cur);
-    if (!parent || parent === cur || parent <= 1) return null;
+    if (!parent || parent === cur || parent <= 1) return;
     cur = parent;
   }
+}
+
+function findOwner(pid, parents, paneByPid) {
+  for (const ancestor of ancestors(pid, parents)) {
+    if (paneByPid.has(ancestor)) return paneByPid.get(ancestor);
+  }
   return null;
+}
+
+async function resolveRoomCaller(pid, ppid, { remotePort, localPort }, getLaunch) {
+  const [parents, panes] = await Promise.all([parentMap(), t.listPanes()]);
+  if (parents.get(pid) !== ppid) return null;
+  const paneByPid = new Map(panes.map((pane) => [pane.pid, pane]));
+  const pane = findOwner(pid, parents, paneByPid);
+  const launch = pane && getLaunch(pane.name);
+  if (!launch || pane.pid === pid) return null;
+
+  // Check the actual process environment of the launching ancestry. The MCP
+  // child may have had its environment filtered by the agent.
+  const chain = [];
+  for (const ancestor of ancestors(ppid, parents)) {
+    if (ancestor === pane.pid) break;
+    chain.push(ancestor);
+  }
+  if (!chain.length || !Number.isInteger(remotePort) || !Number.isInteger(localPort)) return null;
+  try {
+    const [processes, sockets] = await Promise.all([
+      sh('ps', ['eww', '-p', chain.join(','), '-o', 'command=']),
+      sh('lsof', ['-nP', '-a', '-p', String(pid), `-iTCP@127.0.0.1:${remotePort}`, '-Fn']),
+    ]);
+    const marker = `HANGAR_ROOM_LAUNCH=${launch.mark}`;
+    const socket = `n127.0.0.1:${remotePort}->127.0.0.1:${localPort}`;
+    const verified = processes.split(/\s+/).includes(marker) && sockets.split('\n').includes(socket);
+    return verified ? launch.session : null;
+  } catch {
+    // Process exit or denied observation leaves identity unverified.
+    return null;
+  }
 }
 
 /** Check if a PID belongs to Hangar / Electron main process tree */
@@ -181,4 +218,4 @@ async function kill(pid) {
   }
 }
 
-module.exports = { list, kill, isHangarProcess };
+module.exports = { list, kill, isHangarProcess, resolveRoomCaller };

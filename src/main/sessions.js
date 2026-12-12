@@ -3,13 +3,15 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const { execFile } = require('child_process');
 const { gitBin, GIT_MISSING } = require('./git-bin');
 const { stripVTControlCharacters } = require('util');
 const t = require('./tmux');
 const store = require('./store');
+const { assignRoomHandles } = require('./room-addressing');
 const { loadAgents } = require('./agents');
-const { applyLaunchOptions, optionArgs, validateOptionsPlaceholder } = require('./agent-options');
+const { applyLaunchOptions, optionArgs, validateOptionsPlaceholder, roomLaunchCommand } = require('./agent-options');
 const presets = require('./presets');
 const status = require('./status');
 
@@ -20,6 +22,29 @@ const RESUME_PROBE_MS = 2500;
 const RESUME_PROBE_POLL_MS = 100;
 const RESUME_PROBE_BYTES = 64 * 1024;
 const SHELL_COMMANDS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh']);
+const roomLaunches = new Map();
+
+function launchAgent(sessionId, agent, command, options) {
+  const roomCommand = roomLaunchCommand(agent, command);
+  const mark = roomCommand ? randomUUID() : null;
+  return t.createSession({
+    ...options,
+    // Scope the mark to the launched process tree. A shell left behind in the
+    // pane, or a shared daemon started outside the launch, has no such mark.
+    command: mark ? `/usr/bin/env HANGAR_ROOM_LAUNCH=${mark} ${roomCommand}` : command,
+    env: { HANGAR_SESSION: sessionId },
+  }).then((name) => {
+    if (mark) roomLaunches.set(sessionId, { name, mark });
+    else roomLaunches.delete(sessionId);
+    return name;
+  });
+}
+
+function roomLaunchOf(session) {
+  const launch = roomLaunches.get(session.id);
+  return !session.pending && launch?.name === session.tmuxName ? launch.mark : null;
+}
+
 
 /**
  * Drop sessions whose tmux session is gone; adopt tmux sessions we don't know about.
@@ -60,6 +85,10 @@ async function reconcile() {
     state.lastActiveSessionId = state.sessions[0]?.id ?? null;
   }
 
+  for (const sessionId of roomLaunches.keys()) {
+    if (!state.sessions.some((session) => session.id === sessionId && !session.pending)) roomLaunches.delete(sessionId);
+  }
+  assignRoomHandles(state);
   return store.save(state);
 }
 
@@ -82,7 +111,10 @@ function removeProject(projectId) {
   state.projects = state.projects.filter((p) => p.id !== projectId);
   // its sessions become orphans rather than being killed
   state.sessions.forEach((s) => {
-    if (s.projectId === projectId) s.projectId = null;
+    if (s.projectId !== projectId) return;
+    s.projectId = null;
+    delete s.inRoom;
+    delete s.roomHandle;
   });
   return store.save(state);
 }
@@ -160,6 +192,7 @@ async function createSession({
   title: customTitle,
   note: customNote,
   command: customCommand,
+  inRoom = false,
 }) {
   const state = store.load();
   const agent = loadAgents()[agentId];
@@ -233,12 +266,7 @@ async function createSession({
   }
 
   const sessionId = store.id('s');
-  const tmuxName = await t.createSession({
-    projectPath: launchPath,
-    agentId,
-    command: commandToRun,
-    env: { HANGAR_SESSION: sessionId },
-  });
+  const tmuxName = await launchAgent(sessionId, agent, commandToRun, { projectPath: launchPath, agentId });
 
   const sessionTitle = customTitle && typeof customTitle === 'string' && customTitle.trim()
     ? customTitle.trim().slice(0, 100)
@@ -258,9 +286,11 @@ async function createSession({
     note: sessionNote,
     launchPath,
     worktreePath,
+    ...(inRoom && project && agent.kind !== 'shell' ? { inRoom: true } : {}),
     createdAt: Date.now(),
   });
   fresh.lastActiveSessionId = sessionId;
+  assignRoomHandles(fresh);
   store.save(fresh);
   const reconciled = await reconcile();
   return { ...reconciled, createdSessionId: sessionId };
@@ -335,6 +365,17 @@ function renameSession(sessionId, title) {
     store.save(state);
   }
   return fullState();
+}
+
+function setRoomMember(sessionId, member) {
+  const state = store.load();
+  const session = state.sessions.find((s) => s.id === sessionId);
+  if (!session) return;
+  // A member that leaves keeps its handle, so rejoining restores it (ADR-129).
+  if (member) session.inRoom = true;
+  else delete session.inRoom;
+  assignRoomHandles(state);
+  store.save(state);
 }
 
 function setSessionNote(sessionId, note) {
@@ -660,18 +701,15 @@ async function startParkedSession(sessionId, options = {}) {
     try { fs.unlinkSync(capturePath); } catch (err) { if (err.code !== 'ENOENT') throw err; }
   }
 
-  const tmuxName = await t.createSession({
-    projectPath: session.launchPath,
-    agentId: session.agentId,
-    command: commandToRun,
-    env: { HANGAR_SESSION: sessionId },
-    capturePath,
+  const tmuxName = await launchAgent(sessionId, agent, commandToRun, {
+    projectPath: session.launchPath, agentId: session.agentId, capturePath,
   });
 
   if (options && options.resume) {
     try {
       await verifyResumeStartup(tmuxName, capturePath, resumeFailurePattern);
     } catch (err) {
+      roomLaunches.delete(sessionId);
       await t.killSession(tmuxName).catch(() => {});
       throw err;
     }
@@ -709,7 +747,7 @@ function fullState() {
 
 const activePresetLaunches = new Set();
 
-async function launchPreset({ projectId, presetName, selectedIndices = null }) {
+async function launchPreset({ projectId, presetName, selectedIndices = null, inRoom = false }) {
   const state = store.load();
   const project = state.projects.find((p) => p.id === projectId);
   if (!project) throw new Error('Project not found');
@@ -763,6 +801,7 @@ async function launchPreset({ projectId, presetName, selectedIndices = null }) {
           title: entry.title,
           note: entry.note,
           command: entry.commandAllowed ? entry.command : null,
+          inRoom,
         });
         results.successful.push({
           index: entry.index,
@@ -904,6 +943,7 @@ async function getHandoffData(sessionId, options = {}) {
 }
 
 module.exports = {
+  roomLaunchOf,
   reconcile,
   addProject,
   removeProject,
@@ -914,6 +954,7 @@ module.exports = {
   parkSessions,
   startSession,
   renameSession,
+  setRoomMember,
   setSessionNote,
   setSessionConversation,
   buildResumeCommand,

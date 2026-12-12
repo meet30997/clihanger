@@ -41,6 +41,8 @@ let portsError = null;
 let portRows = [];
 let portsCheckedAt = null;
 let portsView = false;
+let roomProjectId = null;
+let lastRoomProjectId = null;
 let portsGrouped = true;
 let selectedPortKey = null;
 let portsRequest = 0;
@@ -56,6 +58,24 @@ function sessionDisplayName(session) {
   const fallback = state.agents[session.agentId]?.kind === 'shell'
     ? `${agentLabel} · ${session.id.replace(/^s_/, '')}` : (session.pending ? 'Untitled chat' : 'New chat');
   return session.title || session.autoTitle || fallback;
+}
+
+/** Room members are listed in their project's Team Room instead of the sidebar. */
+function isRoomMember(session) {
+  const agent = state.agents[session.agentId];
+  return !!(session.inRoom && session.projectId && agent && agent.kind !== 'shell');
+}
+
+async function setRoomMember(sessionId, member) {
+  const session = state.sessions.find((s) => s.id === sessionId);
+  if (!session?.projectId) return;
+  try {
+    state = await window.hangar.setRoomMember(session.projectId, sessionId, member);
+    render();
+    showToast(member ? `“${sessionDisplayName(session)}” joined the Team Room` : `“${sessionDisplayName(session)}” left the Team Room`);
+  } catch (err) {
+    showError(err.message);
+  }
 }
 
 function submittedChatTitle(sessionId, term, data) {
@@ -214,12 +234,12 @@ async function clearTerminal(sessionId) {
 }
 
 function clearActiveTerminal() {
-  if (hasActiveTerminal()) return clearTerminal(activeId);
+  if (hasActiveTerminal() && !document.activeElement?.closest('#inspector-room')) return clearTerminal(activeId);
 }
 
 function hasActiveTerminal() {
   const session = state.sessions.find((s) => s.id === activeId);
-  return !portsView && !!session && !session.pending && !parkedStarts.has(activeId) && terms.has(activeId);
+  return !portsView && !roomProjectId && !!session && !session.pending && !parkedStarts.has(activeId) && terms.has(activeId);
 }
 
 
@@ -649,6 +669,12 @@ function showContextMenu(x, y, sessionId, opener = null) {
     }
   }
 
+  const target = state.sessions.find((s) => s.id === sessionId);
+  const roomItem = $('#ctx-room');
+  const targetAgent = state.agents[target?.agentId];
+  roomItem.hidden = !target?.projectId || !targetAgent || targetAgent.kind === 'shell';
+  roomItem.textContent = target && isRoomMember(target) ? 'Remove from Team Room' : 'Add to Team Room';
+
   ctxMenu.hidden = false;
   if (opener) ctxMenuItems()[0]?.focus();
 }
@@ -718,7 +744,7 @@ function queueTermSearch(sessionId, query, direction, request) {
 }
 
 function openTermSearch() {
-  if (!hasActiveTerminal()) return;
+  if (!hasActiveTerminal() || document.activeElement?.closest('#inspector-room')) return;
   const searchEl = $('#term-search');
   if (!searchEl) return;
   searchEl.hidden = false;
@@ -1006,6 +1032,11 @@ async function promptRenameSession(sessionId) {
   (restoreFocus?.isConnected ? restoreFocus : $(`[data-session-id="${sessionId}"]`))?.focus();
 }
 
+$('#topbar-room').addEventListener('click', () => {
+  const session = state.sessions.find((s) => s.id === activeId);
+  if (session) showProjectRoom(session.projectId);
+});
+
 $('#topbar-rename').addEventListener('click', () => {
   if (activeId) promptRenameSession(activeId);
 });
@@ -1014,6 +1045,13 @@ $('#ctx-rename')?.addEventListener('click', (e) => {
   const id = ctxTargetSessionId;
   hideContextMenu();
   if (id) promptRenameSession(id);
+});
+
+$('#ctx-room').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const session = state.sessions.find((s) => s.id === ctxTargetSessionId);
+  hideContextMenu();
+  if (session) setRoomMember(session.id, !isRoomMember(session));
 });
 
 $('#ctx-kill')?.addEventListener('click', (e) => {
@@ -1339,6 +1377,91 @@ function startCapability(session) {
 }
 const wheelRemainders = new Map(); // sessionId → fractional terminal rows
 
+const TERMINAL_URL_REGEX = /(https?|HTTPS?):\/\/[^\s"'!*(){}|\\\^<>`]*[^\s"':,.!?{}|\\\^~\[\]`()<>]/g;
+
+/**
+ * Resolve an http(s) URL at the pointer position directly from xterm's active
+ * buffer so Cmd-click works even before mousemove has populated Linkifier2.
+ */
+function terminalLinkAtPoint(term, event) {
+  const screen = term.element?.querySelector('.xterm-screen');
+  const rect = screen?.getBoundingClientRect();
+  if (!screen || !rect.width || !rect.height) return null;
+  const col = Math.floor((event.clientX - rect.left) / rect.width * term.cols);
+  const viewRow = Math.floor((event.clientY - rect.top) / rect.height * term.rows);
+  if (col < 0 || col >= term.cols || viewRow < 0 || viewRow >= term.rows) return null;
+
+  const buf = term.buffer.active;
+  const row = buf.viewportY + viewRow;
+  if (!buf.getLine(row)) return null;
+
+  let startRow = row;
+  while (startRow > 0 && row - startRow < 8 && buf.getLine(startRow)?.isWrapped) {
+    startRow -= 1;
+  }
+  let endRow = row;
+  while (endRow - row < 8 && buf.getLine(endRow + 1)?.isWrapped) {
+    endRow += 1;
+  }
+
+  let text = '';
+  for (let r = startRow; r <= endRow; r++) {
+    const line = buf.getLine(r);
+    if (!line) break;
+    text += line.translateToString(r === endRow);
+  }
+  const targetIdx = (row - startRow) * term.cols + col;
+  const re = new RegExp(TERMINAL_URL_REGEX.source, 'g');
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index <= targetIdx && targetIdx < match.index + match[0].length) {
+      try {
+        const parsed = new URL(match[0]);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return match[0];
+      } catch {}
+    }
+  }
+  return null;
+}
+
+/**
+ * Open http(s) links on the first Cmd-click without letting xterm/tmux mouse
+ * tracking or selection handlers swallow or invalidate the gesture.
+ */
+function trackTerminalCmdLink(sessionId, term, el) {
+  let cancelPending = null;
+  el.addEventListener('mousedown', (press) => {
+    if (press.button !== 0 || !press.metaKey || press.ctrlKey || press.altKey) return;
+    if (!term.element?.querySelector('.xterm-screen')?.contains(press.target)) return;
+    const url = hoveredTerminalLinks.get(sessionId) || terminalLinkAtPoint(term, press);
+    if (!url) return;
+
+    cancelPending?.();
+    press.preventDefault();
+    press.stopImmediatePropagation();
+    term.focus();
+
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    cancelPending = () => {
+      listeners.abort();
+      cancelPending = null;
+    };
+
+    document.addEventListener('mouseup', (up) => {
+      if (up.button !== 0) return;
+      up.preventDefault();
+      up.stopImmediatePropagation();
+      cancelPending?.();
+      if (Math.hypot(up.clientX - press.clientX, up.clientY - press.clientY) <= 6) {
+        window.hangar.openUrl(url).catch((err) => showError(`Could not open link: ${err.message}`));
+      }
+    }, { capture: true, signal });
+    window.addEventListener('blur', () => cancelPending?.(), { signal, once: true });
+  }, true);
+  return () => cancelPending?.();
+}
+
 function terminalMouseCell(term, rect, event) {
   const col = Math.floor((event.clientX - rect.left) / rect.width * term.cols) + 1;
   const row = Math.floor((event.clientY - rect.top) / rect.height * term.rows) + 1;
@@ -1363,6 +1486,7 @@ function trackTerminalSelection(sessionId, term, el) {
       return rect.width && rect.height ? terminalMouseCell(term, rect, event) : null;
     };
     let lastCell = cell(press);
+    let dragged = false;
     let trackingInterrupted = false;
     // xterm removes its document drag listeners if tmux turns tracking off
     // during a redraw. Turning it back on only prepares the next press.
@@ -1384,6 +1508,7 @@ function trackTerminalSelection(sessionId, term, el) {
     if (canResume) {
       document.addEventListener('mousemove', (event) => {
         if (!(event.buttons & 1)) return;
+        if (Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) > 3) dragged = true;
         const at = cell(event);
         if (!at || at === lastCell) return;
         lastCell = at;
@@ -1395,7 +1520,7 @@ function trackTerminalSelection(sessionId, term, el) {
     document.addEventListener('mouseup', (event) => {
       if (event.button !== 0) return;
       if (trackingInterrupted) {
-        event.stopImmediatePropagation();
+        if (dragged || !hoveredTerminalLinks.has(sessionId)) event.stopImmediatePropagation();
         const at = cell(event) || lastCell;
         const modifiers = event.shiftKey ? 4 : 0;
         if (at !== lastCell) sendMouse(32 + modifiers, at);
@@ -1586,6 +1711,13 @@ function getTerm(sessionId) {
     // xterm nudges any cell below WCAG AA contrast until it passes, in either
     // appearance.
     minimumContrastRatio: 4.5,
+    linkHandler: {
+      activate: (_event, uri) => {
+        window.hangar.openUrl(uri).catch((err) => showError(`Could not open link: ${err.message}`));
+      },
+      hover: (_event, uri) => hoveredTerminalLinks.set(sessionId, uri),
+      leave: () => hoveredTerminalLinks.delete(sessionId),
+    },
     theme: {
       ...terminalTheme(),
       selectionBackground: appearance.selectionBackground,
@@ -1606,7 +1738,7 @@ function getTerm(sessionId) {
   // Clickable links via url:open IPC (Finding 1.4)
   if (typeof WebLinksAddon !== 'undefined' && WebLinksAddon.WebLinksAddon) {
     const webLinks = new WebLinksAddon.WebLinksAddon(
-      (_e, uri) => window.hangar.openUrl(uri),
+      (_e, uri) => window.hangar.openUrl(uri).catch((err) => showError(`Could not open link: ${err.message}`)),
       {
         hover: (_event, uri) => hoveredTerminalLinks.set(sessionId, uri),
         leave: () => hoveredTerminalLinks.delete(sessionId),
@@ -1693,7 +1825,12 @@ function getTerm(sessionId) {
       event.stopImmediatePropagation();
     }, true);
   }
-  const stopSelectionGesture = trackTerminalSelection(sessionId, term, el);
+  const stopCmdLinkGesture = trackTerminalCmdLink(sessionId, term, el);
+  const stopSelection = trackTerminalSelection(sessionId, term, el);
+  const stopSelectionGesture = () => {
+    stopCmdLinkGesture();
+    stopSelection();
+  };
   el.addEventListener('contextmenu', (event) => {
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -1755,7 +1892,8 @@ function trimRowsToWidth(term) {
   if (trimmed) term.refresh(0, term.rows - 1);
 }
 
-function showTerm(sessionId, resume = false) {
+function showTerm(sessionId, resume = false, focus = true) {
+  if (roomProjectId) return;
   if (portsView) { portsView = false; render(); }
   if (openingTerms.has(sessionId)) return;
   const session = state.sessions.find((s) => s.id === sessionId);
@@ -1770,7 +1908,7 @@ function showTerm(sessionId, resume = false) {
   const entry = getTerm(sessionId);
   if (!starting && activeId === sessionId) {
     for (const [id, { el }] of terms) el.classList.toggle('active', id === sessionId);
-    entry.term.focus();
+    if (focus) entry.term.focus();
   }
 
   let failure = null;
@@ -1795,11 +1933,13 @@ function showTerm(sessionId, resume = false) {
         openingTerms.delete(sessionId);
         parkedStarts.delete(sessionId);
         render();
-        if (activeId !== sessionId) return;
+        if (activeId !== sessionId || roomProjectId || portsView) return;
         if (failure) {
           offerResumeRetry(sessionId, resume, failure);
         } else {
-          entry.term.focus();
+          if (focus && (document.activeElement === document.body || entry.el.contains(document.activeElement))) {
+            entry.term.focus();
+          }
           scheduleRefit();
         }
       });
@@ -2069,7 +2209,7 @@ function refreshAttention() {
   $('#sidebar-expand-count').hidden = !waiting.length;
   $('#sidebar-expand-count').textContent = waiting.length;
   $('#sidebar-expand').setAttribute('aria-label', waiting.length ? `Show sidebar, ${waiting.length} waiting for you` : 'Show sidebar');
-  const signature = JSON.stringify([portsView, activeId, waiting.map((s) => [s.id, sessionDisplayName(s), s.agentId])]);
+  const signature = JSON.stringify([portsView, roomProjectId, activeId, waiting.map((s) => [s.id, sessionDisplayName(s), s.agentId])]);
   if (signature === attentionSignature) { refreshWaitingDurations(); return; }
   attentionSignature = signature;
   const list = $('#attention-list');
@@ -2077,7 +2217,7 @@ function refreshAttention() {
   list.replaceChildren();
   for (const session of waiting) {
     const row = document.createElement('button');
-    row.className = 'attention-row' + (!portsView && activeId === session.id ? ' active' : '');
+    row.className = 'attention-row' + (!portsView && !roomProjectId && activeId === session.id ? ' active' : '');
     row.dataset.attentionSession = session.id;
     row.setAttribute('aria-label', sessionContext(session));
     const label = document.createElement('span');
@@ -2104,7 +2244,7 @@ function refreshAttention() {
 // watch it, or that you open, counts as seen.
 let reportedViewing;
 function reportViewing() {
-  const session = !portsView && state.sessions.find((s) => s.id === activeId);
+  const session = !portsView && !roomProjectId && state.sessions.find((s) => s.id === activeId);
   const viewing = session && !session.pending ? session.id : null;
   if (viewing === reportedViewing) return;
   reportedViewing = viewing;
@@ -2128,10 +2268,14 @@ function refreshWorkspaceChrome() {
   const firstRun = !state.projects.length && !state.sessions.length;
   document.body.classList.toggle('first-run', firstRun);
   document.body.classList.toggle('ports-view', portsView);
-  $('#terminals').classList.toggle('hidden', portsView);
+  document.body.classList.toggle('room-view', !!roomProjectId);
+  const viewed = !portsView && !roomProjectId && state.sessions.find((s) => s.id === activeId);
+  $('#topbar-room').hidden = !viewed || !isRoomMember(viewed);
+  $('#project-room').hidden = !roomProjectId;
+  $('#terminals').classList.toggle('hidden', portsView || !!roomProjectId);
   $('#ports').classList.toggle('hidden', !portsView);
   $('#ports-toolbar').hidden = !portsView;
-  $('#topbar-right').hidden = portsView;
+  $('#topbar-right').hidden = portsView || !!roomProjectId;
   $('#sidebar-ports').classList.toggle('active', portsView);
   $('#sidebar-ports').setAttribute('aria-pressed', String(portsView));
   $('#sidebar-ports-count').textContent = portsError ? '?' : portsCheckedAt ? String(portRows.length) : '—';
@@ -2147,6 +2291,12 @@ function refreshWorkspaceChrome() {
     $('#current-subtitle').textContent = subtitle;
     setFullContext($('#current-title'), 'Listening Ports');
     setFullContext($('#current-subtitle'), subtitle);
+  } else if (roomProjectId) {
+    const project = state.projects.find((row) => row.id === roomProjectId);
+    $('#current-title').textContent = project.name;
+    $('#current-subtitle').textContent = project.path;
+    setFullContext($('#current-title'), project.name);
+    setFullContext($('#current-subtitle'), project.path);
   }
   if (firstRun) {
     const list = $('#ready-agents');
@@ -2228,7 +2378,7 @@ filesResizer.addEventListener('dblclick', () => {
   saveFilesWidth();
 });
 
-for (const view of ['details', 'files', 'changes']) {
+for (const view of ['details', 'files', 'changes', 'room']) {
   $(`#inspector-${view}-view`).onclick = () => {
     inspectorView = view;
     refreshSessionInspector();
@@ -2424,8 +2574,9 @@ $('#inspector-changes').onclick = () => {
 };
 
 function showChangesView(scope) {
-  if (portsView) {
+  if (portsView || roomProjectId) {
     portsView = false;
+    roomProjectId = null;
     render();
   }
   inspectorView = 'changes';
@@ -2441,31 +2592,38 @@ function refreshSessionInspector() {
   const session = state.sessions.find((s) => s.id === activeId);
   const project = state.projects.find((p) => p.id === session?.projectId);
   const selectedPort = portsView && portRows.find((r) => portKey(r) === selectedPortKey);
-  const showSession = !portsView && !!session;
+  const showSession = !portsView && !roomProjectId && !!session;
   const selectedProject = !session ? state.projects[0] : null;
   const changesSession = session || null;
   changesSessionId = changesSession?.id ?? null;
   refreshChangesCard();
   const changesFolder = changesSession?.worktreePath || changesSession?.launchPath || (selectedProject || project)?.path;
-  const canShowChanges = !portsView && !!changesFolder;
+  const canShowChanges = !portsView && !roomProjectId && !!changesFolder;
+  const canShowRoom = showSession && !!project;
   if (canShowChanges) {
     changesLocation.textContent = changesFolder.split('/').filter(Boolean).pop() || changesFolder;
     changesLocation.title = changesFolder;
   }
   const showChanges = canShowChanges && inspectorView === 'changes';
   const showFiles = showSession && inspectorView === 'files';
+  const showRoom = canShowRoom && inspectorView === 'room';
   const inspectorOpen = !document.body.classList.contains('inspector-hidden');
   $('#topbar-files').hidden = !showSession;
   $('#topbar-files').setAttribute('aria-pressed', String(showFiles && inspectorOpen));
-  filesResizer.hidden = !(showFiles || showChanges) || !inspectorOpen;
+  filesResizer.hidden = !(showFiles || showChanges || showRoom) || !inspectorOpen;
   $('#inspector-views').hidden = !showSession && !canShowChanges;
   $('#inspector-files-view').hidden = !showSession;
   $('#inspector-changes-view').hidden = !canShowChanges;
-  $('#inspector-details-view').setAttribute('aria-pressed', String(!showFiles && !showChanges));
+  $('#inspector-room-view').hidden = !canShowRoom;
+  $('#inspector-room-view').setAttribute('aria-pressed', String(showRoom));
+  $('#inspector-details-view').setAttribute('aria-pressed', String(!showFiles && !showChanges && !showRoom));
   $('#inspector-changes-view').setAttribute('aria-pressed', String(showChanges));
   $('#inspector-files-view').setAttribute('aria-pressed', String(showFiles));
-  $('#session-inspector').hidden = !showSession || showFiles || showChanges;
-  $('#inspector').classList.toggle('files-mode', showFiles || showChanges);
+  $('#session-inspector').hidden = !showSession || showFiles || showChanges || showRoom;
+  $('#inspector').classList.toggle('files-mode', showFiles || showChanges || showRoom);
+  $('#inspector-room').hidden = !showRoom;
+  teamRoom.show(roomProjectId ? $('#project-room') : showRoom && inspectorOpen ? $('#inspector-room') : null,
+    roomProjectId || project?.id);
   gitChanges.update(changesSession, selectedProject || project, showChanges, inspectorOpen);
   projectFiles.update(session?.id, session?.worktreePath || project?.path || session?.launchPath,
     showFiles, inspectorOpen, session?.worktreePath || session?.launchPath || project?.path);
@@ -2718,6 +2876,8 @@ function render() {
     return;
   }
   renderAfterDrag = false;
+  if (!state.projects.some((project) => project.id === roomProjectId)) roomProjectId = null;
+  teamRoom.sync(state.projects);
   const tree = $('#tree');
   const treeScrollTop = $('.sidebar-scroll').scrollTop;
   const focused = tree.contains(document.activeElement) ? document.activeElement : null;
@@ -2739,7 +2899,13 @@ function render() {
   }
 
   const projectIds = state.projects.map((p) => p.id);
+  const activeSession = state.sessions.find((s) => s.id === activeId);
+  // A Room agent's terminal has no row of its own, so its Team Room row shows as active.
+  const activeRoomId = roomProjectId
+    || (!portsView && activeSession && isRoomMember(activeSession) ? activeSession.projectId : null);
   for (const g of groups) {
+    const members = g.sessions.filter(isRoomMember);
+    const listed = g.sessions.filter((s) => !isRoomMember(s));
     const isCollapsed = g.project.id && collapsedProjects.has(g.project.id);
     const wrap = document.createElement('div');
     wrap.className = 'project' + (isCollapsed ? ' collapsed' : '') + (!g.sessions.length ? ' empty-project' : '');
@@ -2794,13 +2960,13 @@ function render() {
       };
     }
     toggle.appendChild(name);
-    if (g.sessions.length) {
+    if (listed.length) {
       const count = document.createElement('span');
       count.className = 'project-count';
-      count.textContent = g.sessions.length;
+      count.textContent = listed.length;
       count.setAttribute('aria-hidden', 'true');
       toggle.appendChild(count);
-      toggle.setAttribute('aria-label', `${toggle.getAttribute('aria-label')}\n${g.sessions.length} session${g.sessions.length === 1 ? '' : 's'}`);
+      toggle.setAttribute('aria-label', `${toggle.getAttribute('aria-label')}\n${listed.length} session${listed.length === 1 ? '' : 's'}`);
     }
     row.appendChild(toggle);
 
@@ -2842,6 +3008,11 @@ function render() {
       enableReorder(row, wrap, 'project', g.project.id, 'projects', projectIds);
     }
     wrap.appendChild(row);
+
+    if (g.project.id && !isCollapsed) {
+      wrap.append(teamRoom.sidebarRow(g.project.id, members, activeRoomId === g.project.id,
+        () => showProjectRoom(g.project.id)));
+    }
 
     if (g.project.id && openLauncherProjectId === g.project.id) {
       const launcher = document.createElement('div');
@@ -2891,10 +3062,8 @@ function render() {
           }
           try {
             state = await window.hangar.createSession(g.project.id, agentId, branch);
-            activeId = state.lastActiveSessionId;
             openLauncherProjectId = null;
-            render();
-            if (activeId) showTerm(activeId);
+            selectSession(state.lastActiveSessionId);
           } catch (err) {
             showError(err.message);
           }
@@ -2968,9 +3137,9 @@ function render() {
     const sessionsContainer = document.createElement('div');
     sessionsContainer.className = 'project-sessions';
 
-    const sessionIds = g.sessions.map((s) => s.id);
+    const sessionIds = listed.map((s) => s.id);
     const sessionGroup = `sessions:${g.project.id}`;
-    for (const s of g.sessions) {
+    for (const s of listed) {
       const agent = state.agents[s.agentId] || { label: s.agentId, color: '#7b7b7c' };
       const el = document.createElement('div');
       el.setAttribute('data-session-id', s.id);
@@ -3012,7 +3181,7 @@ function render() {
       setFullContext(el, sessionContext(s));
 
       el.className = 'session'
-        + (!portsView && s.id === activeId ? ' active' : '')
+        + (!portsView && !roomProjectId && s.id === activeId ? ' active' : '')
         + (s.pending ? ' pending' : '')
         + (!s.pending && isWaitingStatus(s.id) ? ' attention' : '');
 
@@ -3094,7 +3263,8 @@ function render() {
       subtitleText = projName;
     }
   }
-  $('#current-subtitle').textContent = active ? `${activeProject?.name || 'Unassigned'} — ${activeAgent}` : subtitleText;
+  $('#current-subtitle').textContent = active
+    ? `${activeProject?.name || 'Unassigned'} — ${activeAgent}${isRoomMember(active) ? ' · Team Room' : ''}` : subtitleText;
   setFullContext($('#current-subtitle'), active
     ? [...new Set([activeAgent, activeProject?.name || 'Unassigned', activeProject?.path,
       active.worktreePath, active.launchPath].filter(Boolean))].join('\n')
@@ -3132,7 +3302,7 @@ function render() {
 
   const isParked = !!(active && (active.pending || parkedStarts.has(active.id)));
   for (const [id, { el, term }] of terms) {
-    const visible = !portsView && !!active && !isParked && id === active.id;
+    const visible = !portsView && !roomProjectId && !!active && !isParked && id === active.id;
     if (!visible && el.contains(document.activeElement)) term.blur();
     el.classList.toggle('active', visible);
   }
@@ -3197,8 +3367,9 @@ function openStoppedSession(sessionId) {
   showTerm(sessionId, startCapability(session).resume);
 }
 
-function selectSession(id) {
+function selectSession(id, { focusTerminal = true } = {}) {
   portsView = false;
+  roomProjectId = null;
   if (activeId !== id && resumePrompts.size && modalResolve) modalResolve(false);
   if (activeId !== id) {
     closeBreadcrumbEditor();
@@ -3209,14 +3380,125 @@ function selectSession(id) {
   updateCopyModeBadge(id, terminalScrollStates.get(id));
   const session = state.sessions.find((s) => s.id === id);
   if (session && !session.pending) {
-    showTerm(id);
+    showTerm(id, false, focusTerminal);
     refreshTerminalScrollState(id);
-  } else if (session) {
+  } else if (session && focusTerminal) {
     $('#stopped-resume').focus();
   } else {
     $('#current-title').focus();
   }
 }
+
+function showProjectRoom(projectId) {
+  if (!state.projects.some((project) => project.id === projectId)) return;
+  closeBreadcrumbEditor();
+  closeTermSearch();
+  portsView = false;
+  roomProjectId = lastRoomProjectId = projectId;
+  render();
+  teamRoom.focus();
+}
+
+function isRoomShortcut(event) {
+  return event.metaKey && event.shiftKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 'r';
+}
+
+function toggleRoomShortcut() {
+  const session = state.sessions.find((row) => row.id === activeId);
+  if (hasActiveTerminal() && session.projectId) {
+    const showing = inspectorView === 'room' && !document.body.classList.contains('inspector-hidden');
+    inspectorView = showing ? 'details' : 'room';
+    setInspectorVisible(true);
+    if (showing) terms.get(activeId)?.term.focus();
+    else teamRoom.focus();
+  } else if (roomProjectId) {
+    const projectId = roomProjectId;
+    if (session) selectSession(session.id);
+    else {
+      roomProjectId = null;
+      render();
+      [...$('#tree').querySelectorAll('.room-nav')]
+        .find((row) => row.dataset.sidebarFocus === 'room:' + projectId)?.focus();
+    }
+  } else {
+    const project = state.projects.find((row) => row.id === (session?.projectId || lastRoomProjectId)) || state.projects[0];
+    if (project) showProjectRoom(project.id);
+  }
+}
+
+function roomSession(projectId, sessionId) {
+  return state.sessions.find((row) => row.id === sessionId && row.projectId === projectId);
+}
+
+function openRoomSession(projectId, sessionId, view = 'room') {
+  const session = roomSession(projectId, sessionId);
+  if (!session) {
+    showToast('This session is no longer available in the project.');
+    return null;
+  }
+  inspectorView = view;
+  selectSession(sessionId, { focusTerminal: view === 'room' });
+  setInspectorVisible(true);
+  return session;
+}
+
+teamRoom.configure({
+  agents: () => state.agents,
+  diff: (id) => sessionDiffText(id),
+  canResume: (projectId, id) => {
+    const session = roomSession(projectId, id);
+    return !!session && startCapability(session).resume;
+  },
+  openSession: openRoomSession,
+  openChanges(projectId, id, scope, path) {
+    if (openRoomSession(projectId, id, 'changes')) {
+      gitChanges.showScope(scope);
+      if (path) gitChanges.showFile(path);
+      else $('#git-changes-refresh').focus();
+    }
+  },
+  openFile(projectId, id, path) {
+    const session = openRoomSession(projectId, id, 'files');
+    if (!session) return;
+    const project = state.projects.find((row) => row.id === projectId);
+    const root = session.worktreePath || project.path;
+    const workingDirectory = session.worktreePath || session.launchPath || project.path;
+    const prefix = root.replace(/\/$/, '') + '/';
+    if (workingDirectory !== root && !workingDirectory.startsWith(prefix)) {
+      showToast('This file is outside the session’s Files root.');
+      return;
+    }
+    projectFiles.showFile(workingDirectory === root ? path : workingDirectory.slice(prefix.length) + '/' + path);
+  },
+  needsApproval: (id) => isWaitingStatus(id) && statusMetadata[id]?.promptKind !== 'reply',
+  independentSessions: (projectId) => state.sessions
+    .filter((s) => s.projectId === projectId && !isRoomMember(s)
+      && state.agents[s.agentId] && state.agents[s.agentId].kind !== 'shell')
+    .map((s) => ({ id: s.id, agentLabel: state.agents[s.agentId].label, name: sessionDisplayName(s) })),
+  addMember: (sessionId) => setRoomMember(sessionId, true),
+  sessionMenu: showContextMenuFor,
+  openPreset: (projectId, name) => openPresetModal(projectId, name, true),
+  async startSession(projectId, agentId, branch) {
+    const next = await window.hangar.createSession(projectId, agentId, branch, true);
+    return next.lastActiveSessionId;
+  },
+  async worktreeBranch(agentLabel) {
+    const { confirmed, value } = await showModal({
+      title: `Create Git Worktree (${agentLabel})`,
+      message: 'Enter a branch name for an isolated worktree.',
+      inputPlaceholder: 'feature-branch', confirmText: 'Create Worktree',
+    });
+    return confirmed ? value : null;
+  },
+  async confirmClear(projectName) {
+    const { confirmed } = await showModal({
+      title: 'Clear Team Room?',
+      message: `Delete the Room transcript and pending deliveries for “${projectName}”?`,
+      confirmText: 'Clear Room', isDanger: true,
+    });
+    return confirmed;
+  },
+});
 
 /* ---------- Ports Panel (Finding 2.4, 4.11) ---------- */
 
@@ -3244,6 +3526,7 @@ function showPorts() {
   closeBreadcrumbEditor();
   closeTermSearch();
   portsView = true;
+  roomProjectId = null;
   render();
   renderPorts();
   $('#sidebar-ports').focus();
@@ -3388,11 +3671,12 @@ async function confirmCloseProjectSessions(projectId) {
   const project = state.projects.find((p) => p.id === projectId);
   const sessions = state.sessions.filter((s) => s.projectId === projectId);
   if (!project || !sessions.length) return;
+  const roomCount = sessions.filter(isRoomMember).length;
   closingProjects.add(projectId);
   try {
     const { confirmed } = await showModal({
       title: 'Close All Sessions',
-      message: `Close all ${sessions.length} session${sessions.length === 1 ? '' : 's'} in "${project.name}"? Running processes will stop and stopped sessions will be removed. Unsaved work may be lost. The project will stay in the sidebar.`,
+      message: `Close all ${sessions.length} session${sessions.length === 1 ? '' : 's'} in "${project.name}"${roomCount ? `, including ${roomCount} in its Team Room` : ''}? Running processes will stop and stopped sessions will be removed. Unsaved work may be lost. The project will stay in the sidebar.`,
       confirmText: 'Close All Sessions',
       isDanger: true,
     });
@@ -3418,6 +3702,8 @@ async function confirmCloseProjectSessions(projectId) {
 }
 
 async function terminateSession(dyingId) {
+  const dying = state.sessions.find((s) => s.id === dyingId);
+  const returnRoomId = dying && isRoomMember(dying) ? dying.projectId : null;
   closingSessions.add(dyingId);
   terms.get(dyingId)?.stopSelectionGesture();
   try {
@@ -3443,7 +3729,11 @@ async function terminateSession(dyingId) {
     // terminal the user did not ask for, and on a row they may not even have been
     // looking at — closing a background session used to yank the view sideways.
     // Only the session that was on screen loses its selection.
-    if (activeId === dyingId) activeId = null;
+    // A Room agent's terminal was opened from its Room, so that is where it returns.
+    if (activeId === dyingId) {
+      activeId = null;
+      if (returnRoomId && !portsView) roomProjectId = returnRoomId;
+    }
 
     render();
   } finally {
@@ -3492,9 +3782,16 @@ function orderedSessions() {
 window.addEventListener('keydown', (e) => {
   if ($('#settings-dialog').open || modalResolve || !$('#breadcrumb-editor').classList.contains('hidden')) return;
 
+  if (isRoomShortcut(e)) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!e.repeat && !$('#room-mcp-dialog').open && !$('#help-dialog').open) toggleRoomShortcut();
+    return;
+  }
+
   // ⌘1..9 — jump to Nth session
   if (e.metaKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
-    const target = orderedSessions()[Number(e.key) - 1];
+    const target = orderedSessions().filter((s) => !isRoomMember(s))[Number(e.key) - 1];
     if (target) { e.preventDefault(); selectSession(target.id); }
     return;
   }
@@ -3522,6 +3819,7 @@ window.addEventListener('keydown', (e) => {
 
   // ⌘F — find in terminal
   if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+    if (e.target.closest?.('#inspector-room')) return;
     e.preventDefault();
     openTermSearch();
     return;
@@ -3529,6 +3827,7 @@ window.addEventListener('keydown', (e) => {
 
   // ⌘K — clear active terminal scrollback & screen (macOS Terminal parity)
   if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+    if (e.target.closest?.('#inspector-room')) return;
     if (hasActiveTerminal()) {
       e.preventDefault();
       clearActiveTerminal();
@@ -3623,10 +3922,7 @@ async function createHomeTerminalSession() {
   }
   try {
     state = await window.hangar.createSession(null, shellAgentId);
-    activeId = state.lastActiveSessionId;
-    portsView = false;
-    render();
-    if (activeId) showTerm(activeId);
+    selectSession(state.lastActiveSessionId);
   } catch (err) {
     showError(err.message);
   }
@@ -3634,7 +3930,7 @@ async function createHomeTerminalSession() {
 
 async function createNewDefaultSession() {
   const active = state.sessions.find((s) => s.id === activeId);
-  const project = state.projects.find((p) => p.id === active?.projectId)
+  const project = state.projects.find((p) => p.id === (roomProjectId || active?.projectId))
                ?? state.projects[0];
   if (!project) {
     await createHomeTerminalSession();
@@ -3642,11 +3938,8 @@ async function createNewDefaultSession() {
   }
   const defaultAgent = project.defaultAgent || Object.keys(state.agents)[0] || 'default';
   try {
-    state = await window.hangar.createSession(project.id, defaultAgent);
-    activeId = state.lastActiveSessionId;
-    portsView = false;
-    render();
-    if (activeId) showTerm(activeId);
+    state = await window.hangar.createSession(project.id, defaultAgent, undefined, !!roomProjectId);
+    selectSession(state.lastActiveSessionId);
   } catch (err) {
     showError(err.message);
   }
@@ -3691,7 +3984,7 @@ function closeSwitcher() {
   $('#switcher').hidden = true;
   if (switcherFromSidebar && !document.body.classList.contains('sidebar-collapsed')) {
     $('#sidebar-search').focus();
-  } else if (!portsView && activeId && terms.has(activeId) && !state.sessions.find((s) => s.id === activeId)?.pending && !parkedStarts.has(activeId)) {
+  } else if (hasActiveTerminal()) {
     terms.get(activeId).term.focus();
   } else {
     document.body.focus();
@@ -3712,7 +4005,7 @@ function updateSwitcher(query, debounceScrollback = false) {
       title: sessionDisplayName(s),
       fullContext: sessionContext(s),
       note: s.note || null,
-      sub: project?.name ?? 'unassigned',
+      sub: (project?.name ?? 'unassigned') + (isRoomMember(s) ? ' · Team Room' : ''),
       snippet: null,
       color: agent.color,
       status: s.pending ? 'exited' : (statuses[s.id] || 'unknown'),
@@ -3903,7 +4196,7 @@ $('#switcher').addEventListener('keydown', (e) => {
 
 let presetModalOpener = null;
 
-async function openPresetModal(projectId, presetName) {
+async function openPresetModal(projectId, presetName, inRoom = false) {
   const modal = $('#preset-modal');
   if (!modal) return;
 
@@ -3929,7 +4222,7 @@ async function openPresetModal(projectId, presetName) {
   try {
     const preview = await window.hangar.previewPreset(projectId, presetName);
     if (activePresetModal !== pendingModal) return;
-    activePresetModal = { projectId, presetName, preview, isLaunching: false, results: null };
+    activePresetModal = { projectId, presetName, inRoom, preview, isLaunching: false, results: null };
     renderPresetModal();
   } catch (err) {
     $('#preset-modal-subtitle').textContent = 'Error previewing preset';
@@ -4099,7 +4392,8 @@ async function doLaunchPreset(selectedIndices = null) {
     const res = await window.hangar.launchPreset(
       activePresetModal.projectId,
       activePresetModal.presetName,
-      selectedIndices
+      selectedIndices,
+      activePresetModal.inRoom
     );
     activePresetModal.isLaunching = false;
 
@@ -4118,9 +4412,8 @@ async function doLaunchPreset(selectedIndices = null) {
 
     if (res.state) {
       state = res.state;
-      activeId = state.lastActiveSessionId;
-      render();
-      if (activeId) showTerm(activeId);
+      if (activePresetModal.inRoom) showProjectRoom(activePresetModal.projectId);
+      else selectSession(state.lastActiveSessionId);
     }
 
     if (activePresetModal.results.failed.length === 0) {
@@ -4384,7 +4677,7 @@ window.hangar.onStateChanged((s) => {
   // `lastActiveSessionId` instead meant every broadcast that happened to carry a
   // different one — a reconcile after a session died, say — silently switched
   // the user to another terminal.
-  if (s.focusSession && s.focusSession !== activeId) {
+  if (s.focusSession && (s.focusSession !== activeId || roomProjectId || portsView)) {
     selectSession(s.focusSession);
   } else {
     render();

@@ -6,19 +6,22 @@ const {
 } = require('electron');
 const path = require('path');
 const os = require('os');
-const http = require('http');
 const sessions = require('./sessions');
 const ptyman = require('./ptyman');
 const store = require('./store');
 const ports = require('./ports');
 const status = require('./status');
 const agents = require('./agents');
-const { applyLaunchOptions } = require('./agent-options');
+const { applyLaunchOptions, roomLaunchCommand } = require('./agent-options');
 const tmux = require('./tmux');
 const presets = require('./presets');
 const chatTitles = require('./chat-titles');
 const gitChanges = require('./git-changes');
 const projectFiles = require('./project-files');
+const { createRoom } = require('./room');
+const { createHookServer, PORT } = require('./hook-server');
+const { createRoomToolHandler, reviewForRoom } = require('./room-context');
+const { createMcpConfig } = require('./room-mcp-config');
 const {
   validateInvokeRequest,
   validateInvokeResponse,
@@ -41,6 +44,61 @@ let quitConfirmed = false;
 let quitCleanupComplete = false;
 let currentAppearance = { ...FALLBACK_APPEARANCE };
 let appearanceObserver = null;
+
+const room = createRoom({
+  directory: path.join(tmux.HANGAR_DIR, 'rooms'),
+  getState: store.load,
+  getAgents: agents.loadAgents,
+  getStatus: (sessionId) => {
+    const details = status.getDetails(sessionId);
+    return details && { ...details, activeTurn: status.hasActiveTurn(sessionId) };
+  },
+  refreshStatus: (sessionId) => status.pollIfFresh(sessionId),
+  startSession: launchParkedSession,
+  inspectPrompt: (session) => tmux.inspectPrompt(session.tmuxName, roomComposer(session)),
+  pastePrompt: (session, text, isEligible) => tmux.pastePrompt(session.tmuxName, text, {
+    inspect: roomComposer(session), isEligible,
+  }),
+  onSubmit: ({ id }) => {
+    status.noteUserTurn(id);
+    acknowledgeNotification(id);
+    chatTitles.schedule(id);
+  },
+  getContext: (participant, scope) => reviewForRoom(gitChanges.review, participant, {
+    scope, includePatch: false, counts: true,
+  }),
+  beforeSubmit: (session, participant) => gitChanges.markTurn(session.id, participant.workingDirectory),
+  getTurnSummary: async (participant) => {
+    const { files, added, removed, error } = await gitChanges.summary(participant.workingDirectory, participant.sessionId, {
+      scope: 'turn', refresh: true,
+    });
+    return error ? null : { files, added, removed };
+  },
+  getTurnExcerpt: async (session, seq) => {
+    if (!session?.tmuxName) return null;
+    const screen = await tmux.capturePane(session.tmuxName, 80);
+    return status.extractTurnExcerpt(screen, agents.loadAgents()[session.agentId], seq);
+  },
+  openTerminal: showSession,
+  emitUpdate: (payload) => broadcast('room:updated', payload),
+  onError: (err) => console.error('Team Room:', err.message),
+});
+
+const mcpConfig = createMcpConfig(tmux.HANGAR_DIR, PORT, () => tmux.tmuxEnv().PATH);
+const handleRoomTool = createRoomToolHandler({
+  room, review: gitChanges.review, summary: gitChanges.summary,
+  resolveCaller: (pid, ppid, peer) => ports.resolveRoomCaller(pid, ppid, peer, (name) => {
+    const state = store.load();
+    const session = state.sessions.find((row) => row.tmuxName === name && row.projectId);
+    const mark = session && sessions.roomLaunchOf(session);
+    return mark && { mark, session };
+  }),
+});
+
+function roomComposer(session) {
+  const agent = agents.loadAgents()[session.agentId];
+  return (pane, draft) => status.inspectRoomComposer(pane, agent, draft);
+}
 
 app.setName('CliHanger');
 
@@ -160,6 +218,7 @@ function handleStatusChange({ sessionId, status: s, prev, waitingSince, snoozed,
   if (!status.VALID_STATUSES.has(s)) return;
 
   broadcast('status:changed', { sessionId, status: s, waitingSince, snoozed, promptKind, seen, stale, reason, tailExcerpt });
+  room.onParticipantsChanged(store.load().sessions.find((row) => row.id === sessionId)?.projectId);
 
   const waiting = getWaitingSessions().length;
   if (app.dock) app.dock.setBadge(waiting ? String(waiting) : '');
@@ -209,50 +268,26 @@ function handleStatusChange({ sessionId, status: s, prev, waitingSince, snoozed,
 
 async function handleGoneSession(sessionId) {
   acknowledgeNotification(sessionId);
+  const projectId = store.load().sessions.find((row) => row.id === sessionId)?.projectId;
   try {
     await sessions.reconcile();
     broadcast('state:changed', getStateWithTmux());
+    room.onParticipantsChanged(projectId);
   } catch {}
 }
 
 function startHookServer() {
   if (hookServer) return;
-  hookServer = http.createServer((req, res) => {
-    if (req.method !== 'POST') {
-      res.writeHead(405).end();
-      return;
-    }
-
-    const expectedToken = agents.getHookToken();
-    if (expectedToken) {
-      const auth = req.headers['authorization'];
-      if (!auth || auth !== `Bearer ${expectedToken}`) {
-        res.writeHead(401).end();
-        return;
-      }
-    }
-
-    let body = '';
-    req.on('data', (c) => (body += c));
-    req.on('end', () => {
-      try {
-        const { session, event } = JSON.parse(body || '{}');
-        if (session && event && status.VALID_STATUSES.has(event)) {
-          status.setStatus(session, event, handleStatusChange);
-          res.writeHead(204).end();
-        } else {
-          res.writeHead(400).end();
-        }
-      } catch {
-        res.writeHead(400).end();
-      }
-    });
+  hookServer = createHookServer({
+    getToken: agents.getHookToken,
+    setStatus: ({ session, event }) => typeof session === 'string' &&
+      status.setStatus(session, event, handleStatusChange),
+    handleRoom: handleRoomTool,
   });
-
   hookServer.on('error', (err) => {
     console.error('Hook server error:', err.message);
   });
-  hookServer.listen(47823, '127.0.0.1');
+  hookServer.listen(PORT, '127.0.0.1');
 }
 
 function createWindow() {
@@ -644,11 +679,15 @@ app.whenReady().then(async () => {
     console.error('Initial session reconciliation error:', err.message);
   }
 
-  status.start(handleStatusChange, handleGoneSession);
+  status.start(handleStatusChange, handleGoneSession, (session, startedAt) => {
+    room.observe(session.id, startedAt, session.projectId);
+  });
   chatTitles.start(() => {
     broadcast('state:changed', getStateWithTmux());
     updateTray();
   });
+  try { mcpConfig.provision(); }
+  catch { console.error('Could not provision the Team Room MCP script.'); }
   startHookServer();
 
   app.on('activate', () => {
@@ -698,19 +737,19 @@ app.on('before-quit', (event) => {
   chatTitles.stop();
   appearanceObserver?.stop();
   appearanceObserver = null;
-  // Park the open sessions before the tmux server is destroyed, or there is
-  // nothing left to list them from on the next launch.
-  try {
-    sessions.parkSessions();
-  } catch (err) {
-    console.error('Failed to record open sessions for the next launch:', err.message);
-  }
   if (hookServer) {
     try { hookServer.close(); } catch {}
   }
-  ptyman.closeAll();
-
-  tmux.killServer()
+  room.quit().then(() => {
+    // Park the open sessions before the tmux server is destroyed.
+    try {
+      sessions.parkSessions();
+    } catch (err) {
+      console.error('Failed to record open sessions for the next launch:', err.message);
+    }
+    ptyman.closeAll();
+    return tmux.killServer();
+  })
     .catch((err) => console.error('Failed to kill CliHanger sessions during quit:', err.message))
     .finally(() => {
       quitCleanupComplete = true;
@@ -722,11 +761,13 @@ app.on('before-quit', (event) => {
 
 function previewAgentConfiguration(json) {
   const configured = agents.mergeDefaults(agents.parseConfiguration(json));
-  const previews = Object.fromEntries(Object.entries(configured).map(([id, agent]) => [id, {
-    fresh: applyLaunchOptions(agent),
-    resume: agent.resumeCommand ? sessions.buildResumeCommand(agent, 'CONVERSATION_ID') : null,
-    picker: agent.resumePickerCommand ? sessions.buildResumePickerCommand(agent) : null,
-  }]));
+  const previews = Object.fromEntries(Object.entries(configured).map(([id, agent]) => {
+    const fresh = applyLaunchOptions(agent);
+    const resume = agent.resumeCommand ? sessions.buildResumeCommand(agent, 'CONVERSATION_ID') : null;
+    const picker = agent.resumePickerCommand ? sessions.buildResumePickerCommand(agent) : null;
+    return [id, { fresh: roomLaunchCommand(agent, fresh) ?? fresh,
+      resume: roomLaunchCommand(agent, resume) ?? resume, picker: roomLaunchCommand(agent, picker) ?? picker }];
+  }));
   return { valid: true, agents: configured, previews };
 }
 
@@ -739,7 +780,9 @@ handleChecked('agents:save', (_e, { json, revision }) => {
   try {
     previewAgentConfiguration(json);
     const configuration = agents.saveConfiguration(json, revision);
-    broadcast('state:changed', getStateWithTmux());
+    const state = getStateWithTmux();
+    broadcast('state:changed', state);
+    for (const project of state.projects) room.onParticipantsChanged(project.id);
     updateTray();
     return { ok: true, configuration };
   } catch (err) { return { ok: false, error: err.message }; }
@@ -778,11 +821,24 @@ handleChecked('project:add', async () => {
 });
 
 handleChecked('project:remove', async (_e, { projectId }) => {
-  sessions.removeProject(projectId);
+  await room.remove(projectId, () => sessions.removeProject(projectId));
   const state = getStateWithTmux();
   broadcast('state:changed', state);
   return state;
 });
+
+handleChecked('room:get', (_e, request) => room.get(request));
+handleChecked('room:send', (_e, request) => room.send(request));
+handleChecked('room:delivery-action', (_e, request) => room.deliveryAction(request));
+handleChecked('room:set-mode', (_e, request) => room.setMode(request));
+handleChecked('room:set-member', async (_e, request) => {
+  await room.setMember(request, sessions.setRoomMember);
+  const state = getStateWithTmux();
+  broadcast('state:changed', state);
+  return state;
+});
+handleChecked('room:clear', (_e, { projectId }) => room.clear(projectId));
+handleChecked('room:mcp-snippet', () => mcpConfig.snippet());
 
 handleChecked('project:move', async (_e, { projectId, beforeProjectId }) => {
   const state = getStateWithTmux(sessions.moveProject(projectId, beforeProjectId));
@@ -793,28 +849,32 @@ handleChecked('project:move', async (_e, { projectId, beforeProjectId }) => {
 handleChecked('session:move', async (_e, { sessionId, beforeSessionId }) => {
   const state = getStateWithTmux(sessions.moveSession(sessionId, beforeSessionId));
   broadcast('state:changed', state);
+  room.onParticipantsChanged(state.sessions.find((row) => row.id === sessionId)?.projectId);
   return state;
 });
 
-handleChecked('session:create', async (_e, { projectId, agentId, branch }) => {
-  const { createdSessionId } = await sessions.createSession({ projectId, agentId, branch });
+handleChecked('session:create', async (_e, { projectId, agentId, branch, inRoom }) => {
+  const { createdSessionId } = await sessions.createSession({ projectId, agentId, branch, inRoom });
   status.noteFresh(createdSessionId);
   gitChanges.markSessionStart(createdSessionId,
     sessionGitRoot(store.load().sessions.find((row) => row.id === createdSessionId)));
   const state = getStateWithTmux();
   broadcast('state:changed', state);
+  room.onParticipantsChanged(projectId);
   return state;
 });
 
 handleChecked('session:rename', async (_e, { sessionId, title }) => {
   const state = getStateWithTmux(sessions.renameSession(sessionId, title));
   broadcast('state:changed', state);
+  room.onParticipantsChanged(state.sessions.find((row) => row.id === sessionId)?.projectId);
   return state;
 });
 
 handleChecked('session:note', async (_e, { sessionId, note }) => {
   const state = getStateWithTmux(sessions.setSessionNote(sessionId, note));
   broadcast('state:changed', state);
+  room.onParticipantsChanged(state.sessions.find((row) => row.id === sessionId)?.projectId);
   return state;
 });
 
@@ -926,6 +986,7 @@ handleChecked('files:preview', (_e, { sessionId, relativePath }) => {
 });
 
 handleChecked('session:kill', async (_e, { sessionId }) => {
+  const projectId = store.load().sessions.find((row) => row.id === sessionId)?.projectId;
   acknowledgeNotification(sessionId);
   gitChanges.forgetSession(sessionId);
   const state = getStateWithTmux(await sessions.killSession(sessionId));
@@ -933,6 +994,7 @@ handleChecked('session:kill', async (_e, { sessionId }) => {
   const eventState = { ...state };
   delete eventState.lastWarning;
   broadcast('state:changed', eventState);
+  room.onParticipantsChanged(projectId);
   return state;
 });
 
@@ -952,8 +1014,8 @@ handleChecked('preset:preview', async (_e, { projectId, presetName }) => {
   return presets.previewPreset(project.path, project.name, presetName);
 });
 
-handleChecked('preset:launch', async (_e, { projectId, presetName, selectedIndices }) => {
-  const result = await sessions.launchPreset({ projectId, presetName, selectedIndices });
+handleChecked('preset:launch', async (_e, { projectId, presetName, selectedIndices, inRoom }) => {
+  const result = await sessions.launchPreset({ projectId, presetName, selectedIndices, inRoom });
   const rows = store.load().sessions;
   for (const { sessionId } of result.successful || []) {
     status.noteFresh(sessionId);
@@ -962,10 +1024,20 @@ handleChecked('preset:launch', async (_e, { projectId, presetName, selectedIndic
   result.state = getStateWithTmux(result.state);
   const state = getStateWithTmux();
   broadcast('state:changed', state);
+  room.onParticipantsChanged(projectId);
   return result;
 });
 
 /* ---------------- Terminal IPC ---------------- */
+
+async function launchParkedSession(sessionId, { resume }) {
+  const session = await sessions.startSession(sessionId, { resume });
+  status.noteFresh(sessionId);
+  gitChanges.markSessionStart(sessionId, sessionGitRoot(session));
+  broadcast('state:changed', getStateWithTmux());
+  room.onParticipantsChanged(session.projectId);
+  return session;
+}
 
 handleChecked('term:open', async (_e, { sessionId, cols, rows, resume }) => {
   let state = store.load();
@@ -976,15 +1048,12 @@ handleChecked('term:open', async (_e, { sessionId, cols, rows, resume }) => {
   // Starting it here is what makes the restore lazy.
   if (session.pending) {
     try {
-      session = await sessions.startSession(sessionId, { resume: !!resume });
-      status.noteFresh(sessionId);
-      gitChanges.markSessionStart(sessionId, sessionGitRoot(session));
+      session = await launchParkedSession(sessionId, { resume: !!resume });
     } catch (err) {
       console.error('Failed to start parked session:', err.message);
       return { ok: false, error: err.message };
     }
     state = store.load();
-    broadcast('state:changed', getStateWithTmux());
   }
 
   status.noteUserActivity(sessionId);
@@ -1015,6 +1084,7 @@ handleChecked('session:viewing', (_e, { sessionId }) => {
 });
 
 handleChecked('term:input', (_e, { sessionId, data, chatTitle }) => {
+  if (!tmux.isTerminalReport(data)) room.noteInteraction(sessionId);
   // Strip bracketed-paste payloads before checking for Return so multiline
   // pastes (including Insert of review comments) do not look like a submitted turn.
   const outsidePaste = data.replace(/\x1b\[200~[\s\S]*?\x1b\[201~/g, '');
@@ -1045,6 +1115,7 @@ function runningTerminalSession(sessionId) {
 
 handleChecked('term:clear', async (_e, { sessionId }) => {
   const session = runningTerminalSession(sessionId);
+  room.noteInteraction(sessionId);
   await tmux.clearPane(session.tmuxName);
   return { ok: true };
 });
@@ -1054,6 +1125,7 @@ handleChecked('term:move-cursor', async (_e, { sessionId, fromCol, fromRow, toRo
     throw new TypeError('Invalid cursor move');
   }
   const session = runningTerminalSession(sessionId);
+  room.noteInteraction(sessionId);
   return tmux.moveCursorInLine(session.tmuxName, fromCol, fromRow, toRow, chars);
 });
 
@@ -1111,7 +1183,7 @@ handleChecked('ports:list', () => ports.list());
 handleChecked('ports:kill', async (_e, { pid }) => ports.kill(pid));
 handleChecked('url:open', async (_e, { url }) => {
   if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
-    try { await shell.openExternal(url.trim()); } catch {}
+    try { await shell.openExternal(url.trim()); } catch (err) { console.error('url:open failed:', err?.message || err); }
   }
   return { ok: true };
 });

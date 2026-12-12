@@ -10,6 +10,12 @@ const IDLE_POLLS = 2;   // ~4s of no change before we stop calling it "working"
 // A screen change this soon after you typed, opened, resized, or left a session
 // is the TUI repainting for you, not the agent working (ADR-076).
 const USER_ECHO_MS = 4000;
+// A launch types its command into a shell. Until the CLI takes the pane over, a
+// foreground shell means it is still starting, for at most this long (ADR-119).
+const STARTUP_MS = 15000;
+// How long the CLI must hold the pane to count as started. Codex draws a prompt
+// about 0.4 s after launch and finishes its footer within another 0.6 s (ADR-122).
+const STARTED_MS = 1500;
 
 const VALID_STATUSES = new Set(['working', 'needs_input', 'idle', 'exited']);
 
@@ -53,7 +59,7 @@ function hash(text) {
 // A choice list drawn with the chat prompt's marker (Claude's folder-trust
 // dialog has no numbers: `❯ No, exit`) is told apart by its footer, which must
 // be in the bottom lines so a reply quoting it is not a menu (ADR-078).
-const MENU_FOOTER = /\benter\s+(?:to\s+)?(?:confirm|continue|select)\b/i;
+const MENU_FOOTER = /\benter\s+(?:to\s+)?(?:confirm|continue|select)\b|^↑\/↓ Navigate · tab Amend$/iu;
 const MENU_ITEM = /^\d+[.)]\s/;
 
 /**
@@ -83,6 +89,44 @@ function outputArea(screen, agent) {
   const chat = chatPromptLine(lines.slice(tailStart), agent);
   if (!chat || MENU_ITEM.test(chat.text)) return lines.join('\n');
   return lines.slice(0, tailStart + chat.index).join('\n').trimEnd();
+}
+
+/**
+ * Extract a readable excerpt of the agent's reply above its composer chrome.
+ * Returns null if no reply content is visible above the prompt.
+ */
+function extractTurnExcerpt(screen, agent, seq) {
+  if (typeof screen !== 'string' || !screen.trim()) return null;
+  const area = outputArea(screen.replace(SGR, ''), agent);
+  let lines = area.split('\n').map((l) => l.trimEnd());
+  const isChrome = (l) => !l.trim() || isRule(l) || COMPOSER_NOTICE.test(l);
+  while (lines.length && isChrome(lines.at(-1))) lines.pop();
+  if (seq != null) {
+    // Only rows below this prompt belong to its turn. Without the prompt on
+    // screen, or with nothing under it, nothing can be attributed to the turn.
+    const marker = `[Team Room #${seq} `;
+    const idx = lines.findLastIndex((l) => l.includes(marker));
+    if (idx < 0) return null;
+    // The submitted prompt wraps over several rows and ends at a blank one.
+    let start = idx + 1;
+    while (start < lines.length && lines[start].trim()) start++;
+    while (start < lines.length && !lines[start].trim()) start++;
+    lines = lines.slice(start);
+  }
+  while (lines.length && isChrome(lines[0])) lines.shift();
+  while (lines.length && isChrome(lines.at(-1))) lines.pop();
+  if (!lines.length) return null;
+  let truncated = false;
+  if (lines.length > 16) {
+    lines = lines.slice(-16);
+    truncated = true;
+  }
+  let text = lines.join('\n');
+  if (text.length > 1200) {
+    text = text.slice(-1200).replace(/^[^\n]*\n/, '');
+    truncated = true;
+  }
+  return truncated ? `…\n${text}` : text;
 }
 
 /**
@@ -118,72 +162,371 @@ function looksLikePrompt(screen) {
   return checkPrompt(screen).matched;
 }
 
+const SGR = /\x1b\[[\d:;]*m/g;
+const COMPOSER_RULE = /^\s*[─━╌┄—-]{8,}\s*$/u;
+// Claude Code writes the session's name into the rule above its composer.
+const TITLED_RULE = /^\s*[─━╌┄—-]{8,} +\S.*? +[─━╌┄—-]+\s*$/u;
+const isRule = (line) => COMPOSER_RULE.test(line) || TITLED_RULE.test(line);
+const ACTIVE_TURN_FOOTER = /\b(?:esc(?:ape)? to (?:interrupt|cancel|stop)|ctrl\+c to interrupt)\b/i;
+/** An interrupt hint near the composer, above it (Codex) or below it, means a turn is running. */
+const hasActiveTurnFooter = (screen) =>
+  screen.replace(SGR, '').trimEnd().split('\n').slice(-12).some((l) => ACTIVE_TURN_FOOTER.test(l));
+const COMPOSER_SHORTCUTS = /^\s*← for agents · \? for shortcuts(?:\s|$)/u;
+const DRAFT_SHORTCUTS = /^\s*tab to queue message(?:\s|$)/i;
+const INLINE_SHORTCUTS = /^\? for shortcuts(?= {2,}\S)/u;
+const COMPOSER_NOTICE = /^\s*(?:ctrl\+g to edit in Vim · )?✔ Update installed · Restart (?:to update|t…)$/u;
+const AUTO_MODE_PLACEHOLDER = 'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)';
+const WELCOME_ART_ROW = /^\s*[\u2800-\u28ff][\s\u2800-\u28ff]*$/u;
+// A dismissible tip under the last reply, removed once the composer holds a draft.
+const TURN_TIP = /^\s*└\s*Tip:\s/u;
+
+/** Rows without a turn tip and its wrapped continuation rows. */
+function withoutTurnTips(rows) {
+  const kept = [];
+  let inTip = false;
+  for (const line of rows) {
+    if (TURN_TIP.test(line)) { inTip = true; continue; }
+    if (inTip && /^\s{4,}\S/u.test(line)) continue;
+    inTip = false;
+    kept.push(line);
+  }
+  return kept;
+}
+
+function composerHasFooter(lines, row, hasDraft = false) {
+  const first = lines.slice(row + 1).find((line) => line.trim());
+  if (!first || COMPOSER_RULE.test(first)) return true;
+  if (lines[row + 1] || !/^ {2}\S.* · (?:\/|~\/)/u.test(lines[row + 2] || '')) return false;
+  const rest = lines.slice(row + 3);
+  const last = rest.findLastIndex(Boolean);
+  const hasShortcuts = rest.some((line) => COMPOSER_SHORTCUTS.test(line) || (hasDraft && DRAFT_SHORTCUTS.test(line)));
+  return (hasShortcuts || hasDraft) &&
+    rest.slice(0, last + 1).every((line) => /^ {2}\S/u.test(line) || COMPOSER_SHORTCUTS.test(line) || (hasDraft && DRAFT_SHORTCUTS.test(line)));
+}
+
+function draftRowsMatch(rows, expected, indentation) {
+  let rowIndex = 0;
+  for (const expectedLine of expected) {
+    if (rowIndex >= rows.length) return false;
+    let remaining = expectedLine.trimEnd();
+    while (rowIndex < rows.length) {
+      const raw = rows[rowIndex++];
+      const line = rowIndex > 1 && raw.startsWith(indentation) ? raw.slice(indentation.length) : raw;
+      if (line === remaining || raw === remaining) break;
+      if (!line || !remaining.startsWith(line) || rowIndex === rows.length) return false;
+      // Renderers can wrap at a space or inside a long word.
+      remaining = remaining.slice(line.length).trimStart();
+    }
+  }
+  return rowIndex === rows.length;
+}
+
+/**
+ * Agents hide footer hints while the composer holds a draft. Text that only goes
+ * missing is safe to submit past. New text may be a picker or menu that would
+ * take the Enter (ADR-121).
+ */
+function footerOnlyLost(before, after) {
+  const parts = (rows) => rows.flatMap((line) => line.trim().split(/ {2,}| · /)).filter(Boolean);
+  const old = parts(before);
+  let from = 0;
+  return parts(after).every((part) => {
+    const at = old.indexOf(part, from);
+    if (at >= 0) from = at + 1;
+    return at >= 0 || /^tab to queue message$/i.test(part);
+  });
+}
+
+/** A status classification can recognize a reply even while its composer has a draft. */
+function inspectRoomComposer(pane, agent, draft) {
+  if (SHELLS.has(pane.command)) return { state: 'exited' };
+  const lines = pane.lines.map((line) => line.replace(SGR, '').trimEnd());
+  const screen = lines.join('\n');
+  const classification = checkPrompt(screen, agent);
+  if (classification.kind === 'approval') return { state: 'approval' };
+  if (draft) {
+    const { text, before, composer } = draft;
+    const expected = text.split('\n');
+    const prefix = composer.prefix;
+    const prior = before.lines.map((line) => line.replace(SGR, '').trimEnd());
+    if (pane.width !== before.width || pane.height !== before.height || !composerHasFooter(lines, pane.row, true) ||
+        !footerOnlyLost(prior.slice(before.row + 1), lines.slice(pane.row + 1))) {
+      const below = (rows, row) => rows.slice(row + 1)
+        .filter((line) => line && !COMPOSER_RULE.test(line)).join('\n').slice(0, 600);
+      return pane.width !== before.width || pane.height !== before.height
+        ? { state: 'unknown', cause: 'resized' }
+        : { state: 'unknown', cause: 'footer', footers: [below(prior, before.row), below(lines, pane.row)] };
+    }
+    const output = (rows) => {
+      const shown = withoutTurnTips(rows);
+      const retained = composer.placeholder ? shown.filter((line) => !WELCOME_ART_ROW.test(line)) : shown;
+      const rule = retained.at(-1) || '';
+      let text = retained.join('\n');
+      // A CLI's own hints sit right-aligned just above the composer's rule, and
+      // change while it holds a draft.
+      const above = retained.at(-2) || '';
+      const hint = above.search(/\S/u) >= pane.width / 2;
+      if (isRule(rule) && (hint || COMPOSER_NOTICE.test(above))) {
+        text = `${retained.slice(0, -2).join('\n').trimEnd()}\n${rule}`;
+      }
+      // Codex leaves blank rows where its welcome art was.
+      return text.split('\n').filter(Boolean).join('\n');
+    };
+    const oldOutput = output(prior.slice(0, before.row));
+    let cause = 'draft_missing';
+    for (let start = Math.min(before.row, pane.row - expected.length + 1); start >= 0; start--) {
+      if (!lines[start].startsWith(prefix)) continue;
+      const newOutput = output(lines.slice(0, start));
+      // Growing the composer may scroll earlier output off the screen.
+      if (oldOutput !== newOutput && (!newOutput || !oldOutput.endsWith('\n' + newOutput))) {
+        cause = 'output_changed';
+        continue;
+      }
+      const rows = [lines[start].slice(prefix.length).replace(/^[ \u00a0]/u, ''), ...lines.slice(start + 1, pane.row + 1)];
+      if (draftRowsMatch(rows, expected, ' '.repeat(before.col))) return { state: 'draft' };
+    }
+    return { state: 'unknown', cause };
+  }
+  if (classification.kind !== 'reply' || !lines[pane.row] ||
+      !composerHasFooter(lines, pane.row) || hasActiveTurnFooter(screen)) {
+    return { state: 'unknown' };
+  }
+  const chat = chatPromptLine(lines, agent);
+  if (!chat || chat.index !== pane.row) return { state: 'unknown' };
+  if (!chat.text) {
+    const prefix = lines[pane.row];
+    return pane.col === prefix.length || pane.col === prefix.length + 1
+      ? { state: 'ready', prefix } : { state: 'unknown' };
+  }
+  // Some composers paint a dim or gray hint beginning at the cursor. Match
+  // full-text dim/gray styling at pane.col so a typed draft at Home cannot pass.
+  const line = lines[pane.row];
+  const offset = line.length - chat.text.length;
+  const styled = pane.lines[pane.row].match(/\x1b\[[\d;]*m[^\x1b]+/g) || [];
+  const dimmedPlaceholder = styled.some((part) => /^\x1b\[(?:\d+;)*(?:2|90)(?:;\d+)*m/.test(part)
+    && part.replace(/^\x1b\[[\d;]*m/, '').trimEnd() === chat.text);
+  // This unstyled hint shares a footer with the shortcuts label, which is hidden for typed drafts.
+  const autoModePlaceholder = chat.text === AUTO_MODE_PLACEHOLDER &&
+    COMPOSER_RULE.test(lines[pane.row + 1] || '') && INLINE_SHORTCUTS.test(lines[pane.row + 2] || '');
+  if (offset !== pane.col || (!dimmedPlaceholder && !autoModePlaceholder)) return { state: 'unknown' };
+  return { state: 'ready', prefix: line.slice(0, offset).trimEnd(), placeholder: true };
+}
+
+/**
+ * Whether a pane showing a shell belongs to a launch whose CLI has not appeared
+ * yet. `foreground` is the last non-shell command seen there. One sighting can
+ * be a program run by the shell's own startup files, so the CLI counts as
+ * started once the same command has been in front for STARTED_MS.
+ */
+function isStarting(session, foreground) {
+  if (foreground?.launch === session.createdAt && foreground.started) return false;
+  return Date.now() - session.createdAt < STARTUP_MS;
+}
+
+function noteForeground(session, command) {
+  const entry = memory.get(session.id) || {};
+  const last = entry.foreground;
+  if (last?.launch === session.createdAt && last.command === command) {
+    if (Date.now() - last.since >= STARTED_MS) last.started = true;
+    return;
+  }
+  const started = last?.launch === session.createdAt && last.started;
+  memory.set(session.id, {
+    ...entry, foreground: { launch: session.createdAt, command, since: Date.now(), started },
+  });
+}
+
 async function classify(session) {
-  const [screen, panes] = await Promise.all([
-    t.capturePane(session.tmuxName, 30, true),
+  const [capture, panes] = await Promise.all([
+    t.capturePane(session.tmuxName, 30, true).then((screen) => ({ screen }), (error) => ({ error })),
     t.listPanes(),
   ]);
 
   const pane = panes.find((p) => p.name === session.tmuxName);
   if (!pane) return { status: 'gone', reason: 'Pane no longer exists in tmux' };
+  if (capture.error) throw capture.error;
+  const { screen } = capture;
   const launcher = loadAgents()[session.agentId];
   if (SHELLS.has(pane.command) && launcher?.kind !== 'shell') {
+    if (isStarting(session, memory.get(session.id)?.foreground)) {
+      return { status: 'working', unchanged: 0, first: true, reason: 'Waiting for the agent to start' };
+    }
     return { status: 'exited', reason: `Foreground process is shell (${pane.command})` };
   }
+  if (launcher?.kind !== 'shell') noteForeground(session, pane.command);
+  // An interrupt hint near the composer means a turn is running, unlike a bare
+  // screen change, which a submitted prompt alone also causes.
+  const activeTurn = hasActiveTurnFooter(screen);
+  return { ...classifyScreen(), activeTurn };
 
-  const h = hash(outputArea(screen, launcher));
-  const prev = memory.get(session.id) || { hash: null, unchanged: 0 };
+  function classifyScreen() {
+    const h = hash(outputArea(screen, launcher));
+    const prev = memory.get(session.id) || { hash: null, unchanged: 0 };
 
-  // Nothing to compare the first screen with, so it is not evidence of work.
-  if (!prev.hash) {
-    return { status: 'working', hash: h, unchanged: 0, first: true, reason: 'First observation; awaiting output stability (~4s)' };
-  }
+    // Fresh or first-observed sessions already sitting at a reply prompt with no
+    // active-turn footer are ready immediately instead of waiting for IDLE_POLLS.
+    const starting = launcher?.kind !== 'shell' && isStarting(session, prev.foreground);
+    if (!starting && (!prev.hash || prev.fresh)) {
+      const promptCheck = checkPrompt(screen, launcher);
+      const tailLines = screen.replace(SGR, '').trimEnd().split('\n').slice(-12);
+      if (promptCheck.matched && promptCheck.kind === 'reply' && !tailLines.some((l) => ACTIVE_TURN_FOOTER.test(l))) {
+        return {
+          status: 'needs_input',
+          hash: h,
+          unchanged: IDLE_POLLS,
+          promptKind: 'reply',
+          first: !prev.hash,
+          reason: `Prompt pattern matched: ${promptCheck.pattern}`,
+          excerpt: promptCheck.excerpt,
+        };
+      }
+    }
 
-  if (h !== prev.hash) {
-    if (prev.status && prev.userActivityAt && Date.now() - prev.userActivityAt < USER_ECHO_MS) {
+    // Nothing to compare the first screen with, so it is not evidence of work.
+    if (!prev.hash) {
+      return { status: 'working', hash: h, unchanged: 0, first: true, reason: 'First observation; awaiting output stability (~4s)' };
+    }
+
+    if (h !== prev.hash) {
+      if (prev.status && prev.userActivityAt && Date.now() - prev.userActivityAt < USER_ECHO_MS) {
+        return {
+          status: prev.status,
+          hash: h,
+          unchanged: prev.unchanged,
+          promptKind: prev.promptKind,
+          echo: true,
+          reason: 'Screen changed after your input or resize',
+          excerpt: prev.tailExcerpt,
+        };
+      }
+      return { status: 'working', hash: h, unchanged: 0, changed: true, reason: 'Terminal screen content updated' };
+    }
+
+    const unchanged = prev.unchanged + 1;
+
+    if (unchanged < IDLE_POLLS) {
+      return { status: 'working', hash: h, unchanged, reason: 'Awaiting output stability (~4s)' };
+    }
+    const promptCheck = checkPrompt(screen, launcher);
+    if (promptCheck.matched) {
       return {
-        status: prev.status,
+        status: 'needs_input',
         hash: h,
-        unchanged: prev.unchanged,
-        promptKind: prev.promptKind,
-        echo: true,
-        reason: 'Screen changed after your input or resize',
-        excerpt: prev.tailExcerpt,
+        unchanged,
+        promptKind: promptCheck.kind,
+        reason: `Prompt pattern matched: ${promptCheck.pattern}`,
+        excerpt: promptCheck.excerpt,
       };
     }
-    return { status: 'working', hash: h, unchanged: 0, changed: true, reason: 'Terminal screen content updated' };
-  }
-
-  const unchanged = prev.unchanged + 1;
-
-  if (unchanged < IDLE_POLLS) {
-    return { status: 'working', hash: h, unchanged, reason: 'Awaiting output stability (~4s)' };
-  }
-  const promptCheck = checkPrompt(screen, launcher);
-  if (promptCheck.matched) {
     return {
-      status: 'needs_input',
+      status: 'idle',
       hash: h,
       unchanged,
-      promptKind: promptCheck.kind,
-      reason: `Prompt pattern matched: ${promptCheck.pattern}`,
-      excerpt: promptCheck.excerpt,
+      reason: 'Screen unchanged; no prompt pattern matched',
     };
   }
-  return {
-    status: 'idle',
-    hash: h,
-    unchanged,
-    reason: 'Screen unchanged; no prompt pattern matched',
+}
+
+let pollCallbacks = null;
+
+async function pollOne(session) {
+  if (!session?.tmuxName) return;
+  const { onChange, onGone, onObservation } = pollCallbacks || {};
+  let res;
+  const startedAt = Date.now();
+  try {
+    res = await classify(session);
+  } catch (err) {
+    // Keep the last known status, but say it is no longer being observed.
+    const previous = memory.get(session.id);
+    if (previous) {
+      const staleEntry = {
+        ...previous,
+        stale: true,
+        reason: `Observation unavailable; previous status is stale: ${err.message}`,
+        tailExcerpt: null,
+      };
+      memory.set(session.id, staleEntry);
+      if (!previous.stale && VALID_STATUSES.has(staleEntry.status) && onChange) {
+        onChange(changePayload(session.id, staleEntry, staleEntry.status));
+      }
+    }
+    return;
+  }
+  const entry = memory.get(session.id) || {};
+  const status = res.status;
+  const prev = entry.status;
+  const now = Date.now();
+
+  let waitingSince = entry.waitingSince || null;
+  let snoozed = entry.snoozed || false;
+  if (status === 'needs_input') {
+    if (prev !== 'needs_input') {
+      waitingSince = now;
+      snoozed = false;
+    }
+  } else {
+    waitingSince = null;
+    snoozed = false;
+  }
+
+  const newEntry = {
+    ...entry,
+    hash: res.hash !== undefined ? res.hash : entry.hash,
+    unchanged: res.unchanged !== undefined ? res.unchanged : entry.unchanged,
+    status,
+    prevStatus: prev,
+    transitionedAt: prev !== status ? now : (entry.transitionedAt || now),
+    waitingSince,
+    snoozed,
+    promptKind: status === 'needs_input' ? (res.promptKind || null) : null,
+    // Only your next turn makes an acknowledged reply new again (ADR-090).
+    seen: !!entry.seen,
+    // Until the screen is seen changing, leaving the first observation is
+    // not a transition worth a notification (ADR-082).
+    baseline: !!res.first || (!!entry.baseline && !res.changed),
+    stale: false,
+    reason: res.reason,
+    activeTurn: !!res.activeTurn,
+    tailExcerpt: res.excerpt || null,
+    source: 'poll',
+    unannounced: false,
   };
+  markSeenIfViewed(session.id, newEntry);
+  markSeenIfUnused(newEntry);
+  memory.set(session.id, newEntry);
+
+  if (status === 'gone') {
+    // Session disappeared from tmux externally: trigger reconciliation
+    if (entry.status !== status && onGone) onGone(session.id);
+  } else if (VALID_STATUSES.has(status) && (entry.status !== status || entry.unannounced
+      || entry.promptKind !== newEntry.promptKind || !!entry.seen !== newEntry.seen || !!entry.stale)) {
+    if (onChange) onChange(changePayload(session.id, newEntry, prev));
+  }
+  onObservation?.(session, startedAt);
+}
+
+/**
+ * Poll a single session immediately only if it is unpolled, fresh, baseline, or stale.
+ * Avoids advancing `unchanged` early on a normal active working session.
+ */
+async function pollIfFresh(sessionId) {
+  const session = store.load().sessions.find((s) => s.id === sessionId);
+  if (!session?.tmuxName) return;
+  const entry = memory.get(sessionId);
+  if (!entry || !entry.hash || entry.fresh || entry.baseline || entry.stale) {
+    await pollOne(session);
+  }
 }
 
 /**
  * @param {(payload: {sessionId: string, status: string, prev: string, waitingSince?: number, snoozed?: boolean, promptKind?: string, seen?: boolean, stale?: boolean, reason?: string, tailExcerpt?: string}) => void} onChange
  * @param {(sessionId: string) => void} [onGone]
+ * @param {(session: object, startedAt: number) => void} [onObservation]
  */
-function start(onChange, onGone) {
+function start(onChange, onGone, onObservation) {
   stop();
+  pollCallbacks = { onChange, onGone, onObservation };
   timer = setInterval(async () => {
     const { sessions } = store.load();
     const currentSessionIds = new Set(sessions.map((s) => s.id));
@@ -194,74 +537,7 @@ function start(onChange, onGone) {
       // A parked session has no tmux session to look at; it is not gone, it has
       // not started yet. Classifying it would report `gone` forever.
       if (!session.tmuxName) continue;
-      let res;
-      try {
-        res = await classify(session);
-      } catch (err) {
-        // Keep the last known status, but say it is no longer being observed.
-        const previous = memory.get(session.id);
-        if (previous) {
-          const staleEntry = {
-            ...previous,
-            stale: true,
-            reason: `Observation unavailable; previous status is stale: ${err.message}`,
-            tailExcerpt: null,
-          };
-          memory.set(session.id, staleEntry);
-          if (!previous.stale && VALID_STATUSES.has(staleEntry.status)) {
-            onChange(changePayload(session.id, staleEntry, staleEntry.status));
-          }
-        }
-        continue;
-      }
-      const entry = memory.get(session.id) || {};
-      const status = res.status;
-      const prev = entry.status;
-      const now = Date.now();
-
-      let waitingSince = entry.waitingSince || null;
-      let snoozed = entry.snoozed || false;
-      if (status === 'needs_input') {
-        if (prev !== 'needs_input') {
-          waitingSince = now;
-          snoozed = false;
-        }
-      } else {
-        waitingSince = null;
-        snoozed = false;
-      }
-
-      const newEntry = {
-        ...entry,
-        hash: res.hash !== undefined ? res.hash : entry.hash,
-        unchanged: res.unchanged !== undefined ? res.unchanged : entry.unchanged,
-        status,
-        prevStatus: prev,
-        transitionedAt: prev !== status ? now : (entry.transitionedAt || now),
-        waitingSince,
-        snoozed,
-        promptKind: status === 'needs_input' ? (res.promptKind || null) : null,
-        // Only your next turn makes an acknowledged reply new again (ADR-090).
-        seen: !!entry.seen,
-        // Until the screen is seen changing, leaving the first observation is
-        // not a transition worth a notification (ADR-082).
-        baseline: !!res.first || (!!entry.baseline && !res.changed),
-        stale: false,
-        reason: res.reason,
-        tailExcerpt: res.excerpt || null,
-        source: 'poll',
-      };
-      markSeenIfViewed(session.id, newEntry);
-      markSeenIfUnused(newEntry);
-      memory.set(session.id, newEntry);
-
-      if (status === 'gone') {
-        // Session disappeared from tmux externally: trigger reconciliation
-        if (entry.status !== status && onGone) onGone(session.id);
-      } else if (VALID_STATUSES.has(status) && (entry.status !== status
-          || entry.promptKind !== newEntry.promptKind || !!entry.seen !== newEntry.seen || !!entry.stale)) {
-        onChange(changePayload(session.id, newEntry, prev));
-      }
+      await pollOne(session);
     }
   }, POLL_MS);
 }
@@ -269,6 +545,7 @@ function start(onChange, onGone) {
 function stop() {
   if (timer) clearInterval(timer);
   timer = null;
+  pollCallbacks = null;
 }
 
 function setStatus(sessionId, newStatus, onChange, reason = 'Reported via hook') {
@@ -383,7 +660,11 @@ function noteUserKeys(sessionId) {
 
 /** The session was started in this run; it stays unused until your first turn. */
 function noteFresh(sessionId) {
-  memory.set(sessionId, { ...(memory.get(sessionId) || {}), fresh: true });
+  // Nothing seen before this launch describes it. Without a status the entry
+  // would read as idle, which Room takes as ready for a prompt.
+  memory.set(sessionId, {
+    status: 'working', fresh: true, baseline: true, unannounced: true, reason: 'Waiting for the agent to start',
+  });
 }
 
 /** You submitted input to the session, so what it does next is for you. */
@@ -434,6 +715,12 @@ function getDetails(sessionId) {
   };
 }
 
+/** Whether the latest poll saw an active-turn footer. Not part of `status:details`. */
+function hasActiveTurn(sessionId) {
+  const entry = memory.get(sessionId);
+  return !!(entry?.activeTurn && !entry.stale);
+}
+
 function snapshot() {
   const out = {};
   for (const [id, entry] of memory) {
@@ -449,6 +736,7 @@ function snapshot() {
 module.exports = {
   start,
   stop,
+  pollIfFresh,
   setStatus,
   setViewer,
   noteUserActivity,
@@ -458,10 +746,13 @@ module.exports = {
   isWaiting,
   snooze,
   getDetails,
+  hasActiveTurn,
   snapshot,
   classify,
   checkPrompt,
+  inspectRoomComposer,
   outputArea,
+  extractTurnExcerpt,
   memory,
   PROMPT_PATTERNS,
   VALID_STATUSES,
